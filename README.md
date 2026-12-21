@@ -19,6 +19,8 @@ A high-performance, low-latency UDP and WebSocket service for streaming system l
 - **Automatic Reconnect**: Client reconnects automatically with exponential backoff and immediately upon network recovery (such as waking from sleep).
 - **Network Interface Binding**: Optionally bind client connections to a specific LAN interface to bypass VPN tunnels or virtual adapters.
 - **Device Selection & Default Following**: Pin capture/playback to a specific audio device or automatically follow OS default device changes.
+- **AVRCP / MPRIS2 Media Key Forwarding (Linux)**: Forward Bluetooth earbud or desktop media keys (Play/Pause, Next, Previous, Stop) from the client back to the server over the same UDP port.
+- **On-Demand Bidirectional Microphone (Linux)**: Create a PipeWire/PulseAudio virtual microphone (`Audio Sharer Mic`) on the server that only requests mic audio from the client while an app is actively recording—with automatic Bluetooth A2DP ↔ HFP profile switching on the client.
 - **Configurable**: Adjustable sample rate, channels, buffer size, target latency, and playback volume (16-bit PCM).
 
 ## Build
@@ -73,8 +75,10 @@ The server runs on Linux and captures system loopback audio from a PulseAudio or
 | `-buffer-ms` | Capture buffer size in milliseconds                  | `10`       |
 | `-rate`      | Sample rate in Hz                                    | `48000`    |
 | `-channels`  | Number of audio channels                             | `2`        |
-| `-web-addr`  | Listen address for the HTTP/WebSocket web player     | `:8080`    |
-| `-no-tray`   | Run headless without a system tray icon              | `false`    |
+| `-web-addr`    | Listen address for the HTTP/WebSocket web player                                   | `:8080`    |
+| `-no-tray`     | Run headless without a system tray icon                                            | `false`    |
+| `-virtual-mic` | Create a PipeWire/PulseAudio virtual mic (`Audio Sharer Mic`) with on-demand return audio (Linux) | `false` |
+| `-media-keys`  | Dispatch incoming client MPRIS2/AVRCP media keys to local media players (Linux)    | `true`     |
 
 Audio is streamed as **16-bit signed little-endian PCM**.
 
@@ -126,8 +130,12 @@ systemctl --user enable --now audio-sharer
 | `-server`      | Server address override (`host:port`)                      | (config)    |
 | `-device`      | Audio output device override (substring match)             | (config)    |
 | `-latency`     | Playback latency override in ms (`0` = use config)         | `0`         |
-| `-autoconnect` | Connect automatically on launch                            | `true`      |
-| `-no-tray`     | Run headless without a tray icon; print status to terminal | `false`     |
+| `-autoconnect`     | Connect automatically on launch                                                        | `true`  |
+| `-no-tray`         | Run headless without a tray icon; print status to terminal                             | `false` |
+| `-media-keys`      | Export MPRIS2 player to forward local/Bluetooth AVRCP media keys to the server (Linux) | `false` |
+| `-mic`             | Stream reverse microphone audio on demand when requested by the server                 | `false` |
+| `-mic-device`      | Microphone input device override (substring match)                                     | (auto)  |
+| `-bt-auto-profile` | Automatically switch matching Bluetooth card A2DP ↔ HFP while `-mic` is active (Linux) | `true`  |
 
 Example with CLI overrides:
 
@@ -181,6 +189,23 @@ The client logs events to:
 
 - **Linux**: `~/.config/audio-sharer/client.log` (and `stderr` when launched from a terminal)
 - **Windows**: `%APPDATA%\audio-sharer\client.log`
+
+### Remote Audio Hub & Switcher Script (Linux)
+
+You can use a second Linux machine (such as a laptop wired to speakers and/or paired with Bluetooth earbuds) as a remote audio hub over a single UDP port (`:5001`):
+
+1. **Server**: run `./audio_server -virtual-mic` (keeps `-media-keys` enabled by default).
+   - Creates a PipeWire/PulseAudio virtual microphone named **Audio Sharer Mic**.
+   - Watches `pactl subscribe` / `pactl list source-outputs` and only tells the client to enable its microphone while a real app (e.g. Discord, browser call) is actively recording from **Audio Sharer Mic** (ignoring desktop VU peak meters and debouncing brief stops).
+   - Dispatches incoming media keys (`PlayPause`, `Next`, `Previous`, `Stop`) over session D-Bus to active MPRIS2 media players.
+2. **Client**: run `./audio_client -no-tray -server <ip>:5001 -media-keys -mic -device "<output>"`.
+   - Registers an MPRIS2 player (`org.mpris.MediaPlayer2.audio_sharer_client`) with `PlaybackStatus: Playing` while connected so GNOME/KDE/BlueZ automatically route Bluetooth AVRCP earbud buttons back to the server.
+   - When the server requests mic audio, switches the matching Bluetooth card (if `-bt-auto-profile` is enabled) to a headset HFP profile (`headset-head-unit-msbc` / `headset-head-unit`), streams 16 kHz mono 16-bit PCM back over the same UDP socket, and restores the saved A2DP profile as soon as recording stops or the client exits.
+3. **Desktop Shortcut Helper (`scripts/remote-audio-switch`)**:
+   - Bind `scripts/remote-audio-switch speakers` (e.g. `F6`) and `scripts/remote-audio-switch earbuds` (e.g. `F10`) in KDE/GNOME shortcuts.
+   - Creates and selects a silent PipeWire null sink (`Remote Audio`) on the PC, wakes the remote laptop via Wake-on-LAN / WoWLAN if asleep, launches `audio_client` on the laptop over SSH, and starts a background `pactl subscribe` watcher that automatically stops `audio_client` on the laptop as soon as you switch your PC back to any local audio output.
+   - Stop manually at any time with `scripts/remote-audio-switch stop`.
+   - Configure your host/MAC/device settings in `~/.config/audio-sharer/remote-hub.env` (or via environment variables: `PC_IP`, `LAPTOP_SSH`, `LAPTOP_WIRED_MAC`, `LAPTOP_WIFI_MACS`, `BROADCAST_IP`, `WIRED_BROADCAST_IP`, `WALL_SPEAKER_DEVICE`, `EARBUDS_MAC`, `EARBUDS_DEVICE`).
 
 ## Tests
 

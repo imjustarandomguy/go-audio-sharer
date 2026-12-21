@@ -1,0 +1,358 @@
+#!/usr/bin/env bash
+# remote-audio-switch: Switch Linux audio output to a remote Linux host running
+# go-audio-sharer's audio_client (for external Speakers or Bluetooth Earbuds),
+# with Wake-on-LAN, silent local null sink, AVRCP media-key forwarding, on-demand
+# bidirectional microphone, and automatic stop when switching back to local outputs.
+#
+# Configuration:
+#   Create ~/.config/audio-sharer/remote-hub.env (or set REMOTE_AUDIO_CONFIG)
+#   with your host/device settings, e.g.:
+#     PC_IP="10.99.0.1"
+#     LAPTOP_SSH="my-remote-host"
+#     LAPTOP_WIRED_MAC="aa:bb:cc:dd:ee:ff"
+#     LAPTOP_WIFI_MACS="11:22:33:44:55:66"
+#     BROADCAST_IP="192.168.1.255"
+#     WIRED_BROADCAST_IP="10.99.0.255"
+#     WALL_SPEAKER_DEVICE="USB-C"
+#     EARBUDS_DEVICE="Earbuds"
+#
+# Usage:
+#   remote-audio-switch speakers   # Route audio to remote speakers (e.g. bind to F6)
+#   remote-audio-switch earbuds    # Route audio to remote Bluetooth earbuds (e.g. bind to F10)
+#   remote-audio-switch stop       # Stop remote audio_client & watcher
+set -euo pipefail
+
+# --- Optional local config file (kept outside git) ---
+REMOTE_AUDIO_CONFIG="${REMOTE_AUDIO_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/audio-sharer/remote-hub.env}"
+if [[ -f "$REMOTE_AUDIO_CONFIG" ]]; then
+  # shellcheck disable=SC1090
+  source "$REMOTE_AUDIO_CONFIG"
+fi
+
+# --- Configuration (set in remote-hub.env or via environment variables) ---
+PC_IP="${PC_IP:-}"
+SERVER_PORT="${SERVER_PORT:-5001}"
+LAPTOP_SSH="${LAPTOP_SSH:-}"
+
+LAPTOP_WIRED_MAC="${LAPTOP_WIRED_MAC:-}"
+LAPTOP_WIFI_MACS="${LAPTOP_WIFI_MACS:-}"
+BROADCAST_IP="${BROADCAST_IP:-}"
+WIRED_BROADCAST_IP="${WIRED_BROADCAST_IP:-}"
+WAKE_TIMEOUT="${WAKE_TIMEOUT:-30}"
+
+WALL_SPEAKER_DEVICE="${WALL_SPEAKER_DEVICE:-USB-C}"
+EARBUDS_MAC="${EARBUDS_MAC:-}"
+EARBUDS_DEVICE="${EARBUDS_DEVICE:-}"
+MIC_DEVICE="${MIC_DEVICE:-}"
+LATENCY_MS="${LATENCY_MS:-}"
+
+LAPTOP_CLIENT_BIN="${LAPTOP_CLIENT_BIN:-}"
+REMOTE_SINK_NAME="${REMOTE_SINK_NAME:-audio_sharer_remote}"
+REMOTE_SINK_DESC="${REMOTE_SINK_DESC:-Remote Audio}"
+WATCHER_PID_FILE="${WATCHER_PID_FILE:-/tmp/remote-audio-watcher.pid}"
+
+SSH_OPTS=(
+  -o BatchMode=yes
+  -o ConnectTimeout=2
+  -o ServerAliveInterval=5
+  -o ServerAliveCountMax=2
+)
+
+notify() {
+  local title="$1"
+  local body="${2:-}"
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send -a "Audio Sharer" -t 2500 "$title" "$body" 2>/dev/null || true
+  fi
+}
+
+stop_watcher() {
+  if [[ -f "$WATCHER_PID_FILE" ]]; then
+    local old_pid
+    old_pid="$(cat "$WATCHER_PID_FILE" 2>/dev/null || true)"
+    rm -f "$WATCHER_PID_FILE"
+    if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
+      # Kill child pactl subscribe first, then watcher shell.
+      pkill -TERM -P "$old_pid" 2>/dev/null || true
+      kill -TERM "$old_pid" 2>/dev/null || true
+    fi
+  fi
+}
+
+send_wol() {
+  local mac="$1"
+  local bcast="$2"
+  [[ -z "$mac" || -z "$bcast" ]] && return 0
+
+  if command -v wol >/dev/null 2>&1; then
+    wol -i "$bcast" "$mac" >/dev/null 2>&1 || true
+    return 0
+  fi
+  if command -v wakeonlan >/dev/null 2>&1; then
+    wakeonlan -i "$bcast" "$mac" >/dev/null 2>&1 || true
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$mac" "$bcast" <<'PY' >/dev/null 2>&1 || true
+import socket, sys
+mac = sys.argv[1].replace(":", "").replace("-", "")
+bcast = sys.argv[2]
+pkt = b"\xff" * 6 + bytes.fromhex(mac) * 16
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+s.sendto(pkt, (bcast, 9))
+s.close()
+PY
+  fi
+}
+
+wake_laptop_if_needed() {
+  if ssh "${SSH_OPTS[@]}" "$LAPTOP_SSH" true >/dev/null 2>&1; then
+    return 0
+  fi
+
+  notify "Remote Audio" "Waking remote laptop..."
+  send_wol "$LAPTOP_WIRED_MAC" "$WIRED_BROADCAST_IP"
+  send_wol "$LAPTOP_WIRED_MAC" "$BROADCAST_IP"
+  for wmac in $LAPTOP_WIFI_MACS; do
+    send_wol "$wmac" "$BROADCAST_IP"
+  done
+
+  local deadline=$((SECONDS + WAKE_TIMEOUT))
+  while (( SECONDS < deadline )); do
+    sleep 1
+    if ssh "${SSH_OPTS[@]}" "$LAPTOP_SSH" true >/dev/null 2>&1; then
+      return 0
+    fi
+    # Re-send WoL every 4 seconds in case a packet was missed.
+    if (( (deadline - SECONDS) % 4 == 0 )); then
+      send_wol "$LAPTOP_WIRED_MAC" "$WIRED_BROADCAST_IP"
+      for wmac in $LAPTOP_WIFI_MACS; do
+        send_wol "$wmac" "$BROADCAST_IP"
+      done
+    fi
+  done
+
+  notify "Remote Audio" "Laptop did not wake within ${WAKE_TIMEOUT}s"
+  echo "error: remote host '$LAPTOP_SSH' did not respond over SSH within ${WAKE_TIMEOUT}s" >&2
+  return 1
+}
+
+ensure_remote_null_sink() {
+  if ! pactl list short sinks | awk '{print $2}' | grep -Fxq "$REMOTE_SINK_NAME"; then
+    pactl load-module module-null-sink \
+      "sink_name=${REMOTE_SINK_NAME}" \
+      "sink_properties='device.description=\"${REMOTE_SINK_DESC}\"'" >/dev/null
+  fi
+
+  pactl set-default-sink "$REMOTE_SINK_NAME"
+
+  # Move any currently active playback streams onto the silent null sink so
+  # local desk speakers stop immediately and audio_server captures them cleanly.
+  # Never move audio_server's own virtual-mic playback stream (on audio_sharer_mic_sink).
+  local mic_sink_id idx sink_id
+  mic_sink_id="$(pactl list short sinks 2>/dev/null | awk '$2=="audio_sharer_mic_sink"{print $1; exit}' || true)"
+  while read -r idx sink_id _; do
+    if [[ -n "$idx" && ( -z "$mic_sink_id" || "$sink_id" != "$mic_sink_id" ) ]]; then
+      pactl move-sink-input "$idx" "$REMOTE_SINK_NAME" 2>/dev/null || true
+    fi
+  done < <(pactl list short sink-inputs 2>/dev/null || true)
+}
+
+stop_remote_client() {
+  ssh "${SSH_OPTS[@]}" "$LAPTOP_SSH" 'pkill -TERM -x audio_client 2>/dev/null || true' >/dev/null 2>&1 || true
+}
+
+start_remote_client() {
+  local mode="$1"
+  local target_device="$2"
+  local bt_mac="${3:-}"
+
+  local q_mode q_addr q_dev q_mac q_mic q_lat q_bin
+  printf -v q_mode '%q' "$mode"
+  printf -v q_addr '%q' "${PC_IP}:${SERVER_PORT}"
+  printf -v q_dev  '%q' "$target_device"
+  printf -v q_mac  '%q' "$bt_mac"
+  printf -v q_mic  '%q' "$MIC_DEVICE"
+  printf -v q_lat  '%q' "$LATENCY_MS"
+  printf -v q_bin  '%q' "$LAPTOP_CLIENT_BIN"
+
+  ssh "${SSH_OPTS[@]}" "$LAPTOP_SSH" \
+    "bash -s -- $q_mode $q_addr $q_dev $q_mac $q_mic $q_lat $q_bin" <<'REMOTE_EOF'
+set -euo pipefail
+
+mode="${1:-}"
+server_addr="${2:-}"
+target_device="${3:-}"
+bt_mac="${4:-}"
+mic_device="${5:-}"
+latency_ms="${6:-}"
+explicit_bin="${7:-}"
+
+uid="$(id -u)"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/${uid}}"
+if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" && -S "${XDG_RUNTIME_DIR}/bus" ]]; then
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+fi
+
+# Resolve audio_client binary path.
+client_bin=""
+if [[ -n "$explicit_bin" && -x "$explicit_bin" ]]; then
+  client_bin="$explicit_bin"
+elif command -v audio_client >/dev/null 2>&1; then
+  client_bin="$(command -v audio_client)"
+elif [[ -x "$HOME/.local/bin/audio_client" ]]; then
+  client_bin="$HOME/.local/bin/audio_client"
+elif [[ -x "$HOME/src/go-audio-sharer/audio_client" ]]; then
+  client_bin="$HOME/src/go-audio-sharer/audio_client"
+else
+  echo "error: audio_client binary not found on remote host" >&2
+  exit 1
+fi
+
+# Connect Bluetooth earbuds if configured.
+if [[ "$mode" == "earbuds" && -n "$bt_mac" ]] && command -v bluetoothctl >/dev/null 2>&1; then
+  bluetoothctl connect "$bt_mac" >/dev/null 2>&1 || true
+  for _ in 1 2 3 4 5 6 7 8; do
+    if pactl list sinks 2>/dev/null | grep -qi -- "$target_device"; then
+      break
+    fi
+    sleep 1
+  done
+fi
+
+# Stop any running audio_client cleanly before launching the new target.
+if pkill -TERM -x audio_client 2>/dev/null; then
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep -x audio_client >/dev/null 2>&1 || break
+    sleep 0.1
+  done
+  pkill -KILL -x audio_client 2>/dev/null || true
+fi
+
+args=(
+  -no-tray
+  -server "$server_addr"
+  -media-keys
+  -mic
+)
+if [[ "$mode" == "earbuds" ]]; then
+  args+=(-bt-auto-profile=true)
+else
+  args+=(-bt-auto-profile=false)
+fi
+if [[ -n "$target_device" ]]; then
+  args+=(-device "$target_device")
+fi
+if [[ -n "$mic_device" ]]; then
+  args+=(-mic-device "$mic_device")
+fi
+if [[ -n "$latency_ms" ]]; then
+  args+=(-latency "$latency_ms")
+fi
+
+nohup "$client_bin" "${args[@]}" >/tmp/audio_client.log 2>&1 </dev/null &
+REMOTE_EOF
+}
+
+spawn_sink_watcher() {
+  stop_watcher
+
+  (
+    pactl_pid=""
+    cleanup() {
+      if [[ -n "$pactl_pid" ]]; then
+        kill "$pactl_pid" 2>/dev/null || true
+      fi
+      # Only remove PID file if it still belongs to us.
+      if [[ -f "$WATCHER_PID_FILE" && "$(cat "$WATCHER_PID_FILE" 2>/dev/null || true)" == "$BASHPID" ]]; then
+        rm -f "$WATCHER_PID_FILE"
+      fi
+    }
+    trap cleanup EXIT TERM INT
+
+    # Wait briefly for PipeWire default sink events to settle after switching.
+    sleep 0.5
+
+    coproc PACTL_SUB { exec pactl subscribe; }
+    pactl_pid="$PACTL_SUB_PID"
+
+    while IFS= read -r -u "${PACTL_SUB[0]}" line; do
+      case "$line" in
+        *"on server"*|*"on sink"*)
+          current_sink="$(pactl get-default-sink 2>/dev/null || true)"
+          if [[ -n "$current_sink" && "$current_sink" != "$REMOTE_SINK_NAME" ]]; then
+            ssh -o BatchMode=yes -o ConnectTimeout=2 "$LAPTOP_SSH" \
+              'pkill -TERM -x audio_client 2>/dev/null || true' >/dev/null 2>&1 || true
+            exit 0
+          fi
+          ;;
+      esac
+    done
+  ) >/dev/null 2>&1 </dev/null &
+
+  echo "$!" > "$WATCHER_PID_FILE"
+}
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") <speakers|earbuds|stop>
+
+Commands:
+  speakers   Route PC audio to silent null sink and stream to remote Wall Speakers ($WALL_SPEAKER_DEVICE)
+  earbuds    Route PC audio to silent null sink and stream to remote Bluetooth Earbuds ($EARBUDS_DEVICE)
+  stop       Stop local watcher and remote audio_client
+EOF
+}
+
+require_config() {
+  local need_pc="${1:-0}"
+  local missing=()
+  [[ -z "$LAPTOP_SSH" ]] && missing+=("LAPTOP_SSH")
+  [[ "$need_pc" == "1" && -z "$PC_IP" ]] && missing+=("PC_IP")
+  if (( ${#missing[@]} > 0 )); then
+    echo "error: missing required config (${missing[*]}). Set them in ${REMOTE_AUDIO_CONFIG} or as environment variables." >&2
+    return 1
+  fi
+}
+
+main() {
+  local cmd="${1:-}"
+  case "$cmd" in
+    speakers)
+      require_config 1
+      stop_watcher
+      ensure_remote_null_sink
+      wake_laptop_if_needed
+      start_remote_client "speakers" "$WALL_SPEAKER_DEVICE" ""
+      spawn_sink_watcher
+      notify "Remote Audio" "Streaming to Speakers (${WALL_SPEAKER_DEVICE:-default})"
+      ;;
+    earbuds)
+      require_config 1
+      stop_watcher
+      ensure_remote_null_sink
+      wake_laptop_if_needed
+      start_remote_client "earbuds" "$EARBUDS_DEVICE" "$EARBUDS_MAC"
+      spawn_sink_watcher
+      notify "Remote Audio" "Streaming to Bluetooth Earbuds (${EARBUDS_DEVICE:-default})"
+      ;;
+    stop)
+      require_config 0
+      stop_watcher
+      stop_remote_client
+      notify "Remote Audio" "Stopped remote audio client"
+      ;;
+    -h|--help|help|"")
+      usage
+      [[ -n "$cmd" ]]
+      ;;
+    *)
+      echo "error: unknown command '$cmd'" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
