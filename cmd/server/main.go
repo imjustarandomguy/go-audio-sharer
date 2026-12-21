@@ -20,6 +20,8 @@ import (
 	"github.com/gorilla/websocket"
 
 	"go-audio-sharer/internal/audio"
+	"go-audio-sharer/internal/mediakey"
+	"go-audio-sharer/internal/mic"
 	"go-audio-sharer/internal/server"
 	"go-audio-sharer/internal/tray"
 	"go-audio-sharer/internal/udpstream"
@@ -156,6 +158,8 @@ func main() {
 	device := flag.String("device", "", "Audio device name to loopback from (optional)")
 	webAddr := flag.String("web-addr", ":8080", "Address for the HTTP/WebSocket web player")
 	noTray := flag.Bool("no-tray", false, "Run headless without a system tray icon")
+	virtualMic := flag.Bool("virtual-mic", false, "Create a PipeWire/PulseAudio virtual microphone ('Audio Sharer Mic') and request reverse mic audio from connected clients on demand (Linux)")
+	mediaKeys := flag.Bool("media-keys", true, "Dispatch incoming remote media key commands to local MPRIS2 media players (Linux)")
 	flag.Parse()
 
 	listenPort := strings.TrimPrefix(strings.TrimSpace(*port), ":")
@@ -199,6 +203,29 @@ func main() {
 	}, registry)
 	if err != nil {
 		log.Fatalf("failed to initialize UDP server: %v", err)
+	}
+
+	var mkDisp *mediakey.Dispatcher
+	if *mediaKeys {
+		mkDisp = mediakey.NewDispatcher()
+		udpServer.SetMediaKeyHandler(func(key uint8) {
+			if err := mkDisp.Dispatch(key); err != nil {
+				log.Printf("Media key dispatch (%s) error: %v", udpstream.MediaKeyName(key), err)
+			}
+		})
+	}
+
+	var vmic *mic.VirtualMic
+	if *virtualMic {
+		vm, err := mic.NewVirtualMic(func(active bool) {
+			udpServer.SetMicWanted(active)
+		})
+		if err != nil {
+			log.Fatalf("failed to initialize virtual microphone: %v", err)
+		}
+		vmic = vm
+		udpServer.SetMicAudioHandler(vmic.WriteAudio)
+		udpServer.EnableMicControl()
 	}
 
 	mux := http.NewServeMux()
@@ -248,25 +275,37 @@ func main() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 
+	var shutdownOnce sync.Once
 	shutdown := func() {
-		select {
-		case <-statsStop:
-		default:
-			close(statsStop)
-		}
-		udpServer.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = httpServer.Shutdown(ctx)
+		shutdownOnce.Do(func() {
+			select {
+			case <-statsStop:
+			default:
+				close(statsStop)
+			}
+			if vmic != nil {
+				vmic.Close()
+			}
+			udpServer.Close()
+			if mkDisp != nil {
+				mkDisp.Close()
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = httpServer.Shutdown(ctx)
+		})
 	}
 
 	if *noTray {
-		select {
-		case <-sigCh:
-			shutdown()
-		}
+		<-sigCh
+		shutdown()
 		return
 	}
+
+	go func() {
+		<-sigCh
+		systray.Quit()
+	}()
 
 	onReady := func() {
 		systray.SetIcon(tray.ServerIcon())

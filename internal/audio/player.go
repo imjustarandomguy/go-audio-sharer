@@ -169,6 +169,14 @@ func (p *Player) SetVolume(v float64) {
 	p.volumeBits.Store(math.Float64bits(v))
 }
 
+// DeviceName returns the name of the currently opened playback device, or ""
+// if the player has not opened a device yet.
+func (p *Player) DeviceName() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.devName
+}
+
 // openAndStartDevice initializes and starts the playback device on the pinned
 // audio context thread. Caller must not hold p.mu around this call.
 func (p *Player) openAndStartDevice() (*malgo.Device, malgo.DeviceID, bool, error) {
@@ -783,6 +791,14 @@ func (p *Player) LatencyMs() float64 {
 		return 0
 	}
 	return float64(b) * 1000.0 / float64(bytesPerSec)
+}
+
+// TriggerDeviceReopen schedules an asynchronous playback device reopen via
+// DeviceMonitor (e.g. after a Bluetooth profile switch between A2DP and HFP).
+func (p *Player) TriggerDeviceReopen() {
+	if p != nil && p.monitor != nil {
+		p.monitor.markDirty()
+	}
 }
 
 func (p *Player) Close() {

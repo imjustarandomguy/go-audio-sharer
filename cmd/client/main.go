@@ -82,6 +82,10 @@ func main() {
 	latency := flag.Int("latency", 0, "Playback latency override in ms (0 = use config)")
 	autoConnect := flag.Bool("autoconnect", true, "Connect automatically on launch")
 	noTray := flag.Bool("no-tray", false, "Run headless without a tray icon; print status to the terminal")
+	mediaKeys := flag.Bool("media-keys", false, "Expose MPRIS2 player to forward local/Bluetooth AVRCP media keys to the server (Linux)")
+	micEnabled := flag.Bool("mic", false, "Enable on-demand reverse microphone streaming when requested by the server")
+	micDevice := flag.String("mic-device", "", "Optional microphone input device override (substring match)")
+	btAutoProfile := flag.Bool("bt-auto-profile", true, "Automatically switch matching Bluetooth card between A2DP and HFP/headset when -mic activates (Linux)")
 	flag.Parse()
 
 	cfg, err := config.Load()
@@ -110,6 +114,12 @@ func main() {
 	}
 
 	app := client.New(cfg)
+	app.SetFeatures(client.Features{
+		MediaKeys:     *mediaKeys,
+		MicEnabled:    *micEnabled,
+		MicDevice:     *micDevice,
+		BTAutoProfile: *btAutoProfile,
+	})
 
 	if *noTray {
 		runHeadless(app, *autoConnect)

@@ -9,6 +9,8 @@ import (
 
 	"go-audio-sharer/internal/audio"
 	"go-audio-sharer/internal/config"
+	"go-audio-sharer/internal/mediakey"
+	"go-audio-sharer/internal/mic"
 	"go-audio-sharer/internal/netutil"
 	"go-audio-sharer/internal/udpstream"
 )
@@ -19,11 +21,21 @@ const (
 	stopTimeout = 2 * time.Second
 )
 
+// Features holds optional runtime client features enabled via CLI flags.
+type Features struct {
+	MediaKeys     bool
+	MicEnabled    bool
+	MicDevice     string
+	BTAutoProfile bool
+}
+
 // App manages the client streaming session, reconnect logic, and state.
 type App struct {
 	cfg           config.Config
+	features      Features
 	mu            sync.Mutex
 	currentPlayer *audio.Player
+	mediaKeyRecv  *mediakey.Receiver
 	running       bool
 	cancel        context.CancelFunc
 	loopDone      chan struct{}
@@ -33,6 +45,14 @@ type App struct {
 
 func New(cfg config.Config) *App {
 	return &App{cfg: cfg, status: "Stopped"}
+}
+
+// SetFeatures configures optional runtime features (media key forwarding,
+// reverse microphone streaming, and Bluetooth profile switching).
+func (a *App) SetFeatures(f Features) {
+	a.mu.Lock()
+	a.features = f
+	a.mu.Unlock()
 }
 
 // SetStatusCallback registers a handler fired whenever status changes.
@@ -112,12 +132,31 @@ func (a *App) Start() {
 		return
 	}
 	a.running = true
+	wantMediaKeys := a.features.MediaKeys
+	hasMediaRecv := a.mediaKeyRecv != nil
 	ctx, cancel := context.WithCancel(context.Background())
 	wake := make(chan struct{}, 1)
 	loopDone := make(chan struct{})
 	a.cancel = cancel
 	a.loopDone = loopDone
 	a.mu.Unlock()
+
+	if wantMediaKeys && !hasMediaRecv {
+		recv, err := mediakey.NewReceiver(nil)
+		if err != nil {
+			log.Printf("Warning: media key receiver disabled: %v", err)
+		} else {
+			a.mu.Lock()
+			if a.running && a.mediaKeyRecv == nil {
+				a.mediaKeyRecv = recv
+				recv = nil
+			}
+			a.mu.Unlock()
+			if recv != nil {
+				recv.Close()
+			}
+		}
+	}
 
 	a.updateStatus("Connecting")
 	go a.watchInterface(ctx, wake)
@@ -150,6 +189,15 @@ func (a *App) Stop() {
 			log.Printf("Timed out waiting for streaming loop to stop")
 		}
 	}
+
+	a.mu.Lock()
+	recv := a.mediaKeyRecv
+	a.mediaKeyRecv = nil
+	a.mu.Unlock()
+	if recv != nil {
+		recv.Close()
+	}
+
 	a.updateStatus("Stopped")
 }
 
@@ -289,6 +337,8 @@ func (a *App) connectAndStream(ctx context.Context, onConnected func()) error {
 	a.mu.Lock()
 	a.currentPlayer = p
 	vol := a.cfg.Volume
+	feat := a.features
+	mkRecv := a.mediaKeyRecv
 	a.mu.Unlock()
 	p.SetVolume(vol)
 	defer func() {
@@ -298,6 +348,34 @@ func (a *App) connectAndStream(ctx context.Context, onConnected func()) error {
 		}
 		a.mu.Unlock()
 	}()
+
+	if mkRecv != nil {
+		mkRecv.SetHandler(func(key uint8) {
+			if err := sess.SendMediaKey(key); err != nil {
+				log.Printf("Failed to send media key %s: %v", udpstream.MediaKeyName(key), err)
+			}
+		})
+		mkRecv.SetActive(true)
+		defer func() {
+			mkRecv.SetActive(false)
+			mkRecv.SetHandler(nil)
+		}()
+	}
+
+	if feat.MicEnabled {
+		micCtrl := mic.NewController(
+			mic.ControllerConfig{
+				PlaybackDevice:       cfg.Device,
+				ActivePlaybackDevice: p.DeviceName,
+				MicDevice:            feat.MicDevice,
+				BTAutoProfile:        feat.BTAutoProfile,
+			},
+			sess.SendMicAudio,
+			p.TriggerDeviceReopen,
+		)
+		defer micCtrl.Close()
+		sess.SetMicCtrlHandler(micCtrl.SetWanted)
+	}
 
 	a.updateStatus("Connected")
 	if onConnected != nil {

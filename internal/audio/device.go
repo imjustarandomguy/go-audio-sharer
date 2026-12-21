@@ -19,6 +19,7 @@ const (
 
 var (
 	errNoPlaybackDevice   = errors.New("no playback device available")
+	errNoCaptureDevice    = errors.New("no capture device available")
 	errAudioContextClosed = errors.New("audio context closed")
 
 	// recorderBackends matches Recorder's preferred backend order on Linux
@@ -293,6 +294,54 @@ func ListPlaybackDeviceDescriptionsWith(ctx malgo.Context) ([]DeviceDesc, error)
 		})
 	}
 	return out, nil
+}
+
+// isMonitorName reports whether a PulseAudio/PipeWire capture device name is a
+// sink loopback monitor ("Monitor of ...") rather than a real microphone.
+func isMonitorName(name string) bool {
+	return strings.HasPrefix(strings.ToLower(name), "monitor of ")
+}
+
+// captureDeviceMatch selects a microphone capture device (avoiding sink
+// loopback monitors unless explicitly requested in filter). Returns the device
+// and whether it strictly satisfied filter (always true when filter is empty).
+func captureDeviceMatch(ctx malgo.Context, filter string) (*malgo.DeviceInfo, bool, error) {
+	devs, err := ctx.Devices(malgo.Capture)
+	if err != nil {
+		return nil, false, fmt.Errorf("could not enumerate capture devices: %w", err)
+	}
+	if filter != "" {
+		lf := strings.ToLower(filter)
+		wantMonitor := strings.Contains(lf, "monitor")
+		for i := range devs {
+			name := devs[i].Name()
+			if !wantMonitor && isMonitorName(name) {
+				continue
+			}
+			if strings.Contains(strings.ToLower(name), lf) {
+				return &devs[i], true, nil
+			}
+		}
+	}
+	for i := range devs {
+		if devs[i].IsDefault != 0 && !isMonitorName(devs[i].Name()) {
+			return &devs[i], filter == "", nil
+		}
+	}
+	for i := range devs {
+		if !isMonitorName(devs[i].Name()) {
+			return &devs[i], filter == "", nil
+		}
+	}
+	for i := range devs {
+		if devs[i].IsDefault != 0 {
+			return &devs[i], filter == "", nil
+		}
+	}
+	if len(devs) > 0 {
+		return &devs[0], filter == "", nil
+	}
+	return nil, false, errNoCaptureDevice
 }
 
 // loopbackCaptureDevice finds the monitor capture device for the chosen/default
