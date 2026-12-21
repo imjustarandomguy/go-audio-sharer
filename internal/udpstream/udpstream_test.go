@@ -657,3 +657,251 @@ func TestServerByeWithWrongClientIDIgnored(t *testing.T) {
 		t.Fatalf("matching BYE did not remove peer: count=%d", reg.Count())
 	}
 }
+
+func TestMediaKeyAndMicPacketCodecs(t *testing.T) {
+	// MediaKey round-trip
+	var mk [MediaKeySize]byte
+	if n := EncodeMediaKey(mk[:], 0xdeadbeefcafebabe, MediaKeyNext); n != MediaKeySize {
+		t.Fatalf("EncodeMediaKey = %d, want %d", n, MediaKeySize)
+	}
+	cid, key, ok := DecodeMediaKey(mk[:])
+	if !ok || cid != 0xdeadbeefcafebabe || key != MediaKeyNext {
+		t.Fatalf("DecodeMediaKey = (%x, %d, %v)", cid, key, ok)
+	}
+	mk[12] = 99 // invalid key code
+	if _, _, ok := DecodeMediaKey(mk[:]); ok {
+		t.Fatal("expected invalid media key code to be rejected")
+	}
+	if _, _, ok := DecodeMediaKey(mk[:MediaKeySize-1]); ok {
+		t.Fatal("expected truncated media key packet to be rejected")
+	}
+
+	// MicCtrl round-trip
+	var mc [MicCtrlSize]byte
+	if n := EncodeMicCtrl(mc[:], 0x1234, true); n != MicCtrlSize {
+		t.Fatalf("EncodeMicCtrl = %d, want %d", n, MicCtrlSize)
+	}
+	epoch, enabled, ok := DecodeMicCtrl(mc[:])
+	if !ok || epoch != 0x1234 || !enabled {
+		t.Fatalf("DecodeMicCtrl(true) = (%x, %v, %v)", epoch, enabled, ok)
+	}
+	EncodeMicCtrl(mc[:], 0x5678, false)
+	epoch, enabled, ok = DecodeMicCtrl(mc[:])
+	if !ok || epoch != 0x5678 || enabled {
+		t.Fatalf("DecodeMicCtrl(false) = (%x, %v, %v)", epoch, enabled, ok)
+	}
+	mc[12] = 2 // invalid enabled byte
+	if _, _, ok := DecodeMicCtrl(mc[:]); ok {
+		t.Fatal("expected invalid mic ctrl enabled byte to be rejected")
+	}
+
+	// MicAudio round-trip
+	micFmt := Format{SampleRate: 16000, Channels: 1, BitsPerSample: 16}
+	ma := make([]byte, DataHeaderSize+6)
+	EncodeDataHeader(ma, TypeMicAudio, 77, 0x4321, micFmt)
+	copy(ma[DataHeaderSize:], []byte{1, 2, 3, 4, 5, 6})
+	seq, mEpoch, df, payload, ok := DecodeMicAudioPacket(ma)
+	if !ok || seq != 77 || mEpoch != 0x4321 || df != micFmt || !bytes.Equal(payload, []byte{1, 2, 3, 4, 5, 6}) {
+		t.Fatalf("DecodeMicAudioPacket = (%d, %x, %+v, %v, %v)", seq, mEpoch, df, payload, ok)
+	}
+	// DecodeDataPacket must still reject TypeMicAudio (server->client only)
+	if _, _, _, _, _, ok := DecodeDataPacket(ma); ok {
+		t.Fatal("DecodeDataPacket should reject TypeMicAudio")
+	}
+}
+
+func TestMediaKeyForwardingAndValidation(t *testing.T) {
+	srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	srv := mustNewServer(t, srvConn, newMockAudioSource(), Format{SampleRate: 48000, Channels: 2, BitsPerSample: 16}, nil)
+
+	gotKeys := make(chan uint8, 8)
+	srv.SetMediaKeyHandler(func(key uint8) {
+		gotKeys <- key
+	})
+
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = srv.Serve()
+	}()
+	defer func() {
+		srv.Close()
+		<-srvDone
+	}()
+
+	// Unregistered sender must be ignored.
+	rogueConn, err := net.DialUDP("udp4", nil, srvConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatalf("DialUDP rogue: %v", err)
+	}
+	defer rogueConn.Close()
+	var roguePkt [MediaKeySize]byte
+	EncodeMediaKey(roguePkt[:], 0x9999, MediaKeyStop)
+	_, _ = rogueConn.Write(roguePkt[:])
+
+	// Registered client connects via Handshake.
+	cliConn, err := net.DialUDP("udp4", nil, srvConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatalf("DialUDP client: %v", err)
+	}
+	defer cliConn.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	sess, _, err := Handshake(ctx, cliConn, time.Second)
+	if err != nil {
+		t.Fatalf("Handshake: %v", err)
+	}
+	defer sess.Close()
+
+	// Wrong clientID from same UDP addr must also be ignored.
+	EncodeMediaKey(roguePkt[:], sess.clientID^0x1, MediaKeyStop)
+	_, _ = cliConn.Write(roguePkt[:])
+
+	// Valid media keys must be dispatched in order.
+	want := []uint8{MediaKeyPlayPause, MediaKeyNext, MediaKeyPrevious}
+	for _, k := range want {
+		if err := sess.SendMediaKey(k); err != nil {
+			t.Fatalf("SendMediaKey(%d): %v", k, err)
+		}
+	}
+
+	for i, w := range want {
+		select {
+		case got := <-gotKeys:
+			if got != w {
+				t.Fatalf("key[%d] = %d, want %d", i, got, w)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for key[%d] (%d)", i, w)
+		}
+	}
+
+	select {
+	case extra := <-gotKeys:
+		t.Fatalf("unexpected extra media key dispatched: %d", extra)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestBidirectionalMicControlAndAudioFlow(t *testing.T) {
+	srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	srv := mustNewServer(t, srvConn, newMockAudioSource(), Format{SampleRate: 48000, Channels: 2, BitsPerSample: 16}, nil)
+
+	var (
+		micMu  sync.Mutex
+		micPCM []byte
+		gotPCM = make(chan struct{}, 1)
+	)
+	srv.SetMicAudioHandler(func(seq uint32, epoch uint16, f Format, pcm []byte) {
+		micMu.Lock()
+		micPCM = append(micPCM, pcm...)
+		if len(micPCM) >= 640 {
+			select {
+			case gotPCM <- struct{}{}:
+			default:
+			}
+		}
+		micMu.Unlock()
+	})
+
+	// Set mic wanted BEFORE client connects to verify HELLO piggyback delivers it!
+	srv.SetMicWanted(true)
+
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = srv.Serve()
+	}()
+	defer func() {
+		srv.Close()
+		<-srvDone
+	}()
+
+	cliConn, err := net.DialUDP("udp4", nil, srvConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer cliConn.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	sess, _, err := Handshake(ctx, cliConn, time.Second)
+	if err != nil {
+		t.Fatalf("Handshake: %v", err)
+	}
+
+	micStates := make(chan bool, 4)
+	sess.SetMicCtrlHandler(func(enabled bool) {
+		micStates <- enabled
+	})
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- sess.Run(ctx, func(pcm []byte) error { return nil })
+	}()
+
+	// Client must receive initial mic=true from piggybacked TypeMicCtrl.
+	select {
+	case st := <-micStates:
+		if !st {
+			t.Fatal("expected initial mic state true, got false")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial TypeMicCtrl(true)")
+	}
+
+	// Send 640 bytes (20 ms @ 16kHz mono 16-bit) reverse mic audio.
+	micFmt := Format{SampleRate: 16000, Channels: 1, BitsPerSample: 16}
+	wantMic := make([]byte, 640)
+	for i := range wantMic {
+		wantMic[i] = byte((i * 7) & 0xFF)
+	}
+	if err := sess.SendMicAudio(micFmt, wantMic); err != nil {
+		t.Fatalf("SendMicAudio: %v", err)
+	}
+
+	select {
+	case <-gotPCM:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for server to receive reverse mic PCM")
+	}
+
+	micMu.Lock()
+	if !bytes.Equal(micPCM, wantMic) {
+		t.Fatalf("received mic PCM len=%d did not match sent len=%d", len(micPCM), len(wantMic))
+	}
+	micMu.Unlock()
+
+	// Disable mic on server -> client must receive TypeMicCtrl(false) and
+	// server must ignore further reverse mic packets.
+	srv.SetMicWanted(false)
+	select {
+	case st := <-micStates:
+		if st {
+			t.Fatal("expected mic state transition to false, got true")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for TypeMicCtrl(false)")
+	}
+
+	_ = sess.SendMicAudio(micFmt, wantMic)
+	time.Sleep(40 * time.Millisecond)
+	micMu.Lock()
+	gotLen := len(micPCM)
+	micMu.Unlock()
+	if gotLen != len(wantMic) {
+		t.Fatalf("server accepted mic audio after SetMicWanted(false): len=%d, want %d", gotLen, len(wantMic))
+	}
+
+	cancel()
+	<-runDone
+}

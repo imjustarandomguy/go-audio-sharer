@@ -42,12 +42,18 @@ type Session struct {
 	// Optional first audio packet if TypeAudio arrived during Handshake.
 	initialSeq     uint32
 	initialPayload []byte
+	initialMicCtrl *bool
 
 	packetsLost atomic.Uint64
 	outOfOrder  atomic.Uint64
 
-	ctrlMu  sync.Mutex
-	byeSent bool
+	micEpoch uint16
+	micSeq   atomic.Uint32
+	closed   atomic.Bool
+
+	ctrlMu    sync.Mutex
+	byeSent   bool
+	onMicCtrl func(enabled bool)
 }
 
 func randomClientID() uint64 {
@@ -72,6 +78,7 @@ func Handshake(ctx context.Context, conn *net.UDPConn, timeout time.Duration) (*
 
 	deadline := time.Now().Add(timeout)
 	buf := make([]byte, 2048)
+	var initialMicCtrl *bool
 
 	// Unblock Read immediately if ctx is cancelled during handshake, and always
 	// join this goroutine before Handshake returns so it cannot touch conn later.
@@ -132,6 +139,12 @@ func Handshake(ctx context.Context, conn *net.UDPConn, timeout time.Duration) (*
 				break
 			}
 
+			if _, enabled, ok := DecodeMicCtrl(buf[:n]); ok {
+				v := enabled
+				initialMicCtrl = &v
+				continue
+			}
+
 			pktType, seq, epoch, f, payload, ok := DecodeDataPacket(buf[:n])
 			if !ok {
 				continue
@@ -148,6 +161,8 @@ func Handshake(ctx context.Context, conn *net.UDPConn, timeout time.Duration) (*
 				handshakeTime:     time.Now(),
 				keepaliveInterval: defaultKeepaliveInterval,
 				readTimeout:       defaultReadTimeout,
+				initialMicCtrl:    initialMicCtrl,
+				micEpoch:          randomEpoch(),
 			}
 			if pktType == TypeAudio && len(payload) > 0 {
 				sess.initialSeq = seq
@@ -169,6 +184,62 @@ func (s *Session) sendHello() {
 	_, _ = s.conn.Write(hello[:])
 }
 
+// SetMicCtrlHandler registers a callback invoked whenever the server's
+// reverse microphone demand changes. The callback must be non-blocking.
+func (s *Session) SetMicCtrlHandler(fn func(enabled bool)) {
+	s.ctrlMu.Lock()
+	s.onMicCtrl = fn
+	s.ctrlMu.Unlock()
+}
+
+// SendMediaKey sends a TypeMediaKey control packet to the server over the
+// existing UDP session socket.
+func (s *Session) SendMediaKey(key uint8) error {
+	if !ValidMediaKey(key) {
+		return errors.New("invalid media key")
+	}
+	s.ctrlMu.Lock()
+	defer s.ctrlMu.Unlock()
+	if s.byeSent {
+		return net.ErrClosed
+	}
+	var pkt [MediaKeySize]byte
+	EncodeMediaKey(pkt[:], s.clientID, key)
+	_, err := s.conn.Write(pkt[:])
+	return err
+}
+
+// SendMicAudio streams raw PCM microphone frames back to the server as
+// single-MTU TypeMicAudio packets over the existing UDP session socket.
+func (s *Session) SendMicAudio(f Format, pcm []byte) error {
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
+	if !f.Valid() || len(pcm) == 0 {
+		return nil
+	}
+	frameBytes := f.FrameBytes()
+	dataLen := (len(pcm) / frameBytes) * frameBytes
+	if dataLen == 0 {
+		return nil
+	}
+	chunkBytes := f.ChunkBytes()
+	var pktBuf [DataHeaderSize + MaxPayloadBytes]byte
+	for off := 0; off < dataLen; off += chunkBytes {
+		end := off + chunkBytes
+		if end > dataLen {
+			end = dataLen
+		}
+		seq := s.micSeq.Add(1)
+		EncodeDataHeader(pktBuf[:], TypeMicAudio, seq, s.micEpoch, f)
+		n := copy(pktBuf[DataHeaderSize:], pcm[off:end])
+		if _, err := s.conn.Write(pktBuf[:DataHeaderSize+n]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Close sends a best-effort BYE packet once and suppresses any further HELLO
 // keepalives so a disconnected client is never re-registered on the server.
 func (s *Session) Close() {
@@ -178,6 +249,7 @@ func (s *Session) Close() {
 		return
 	}
 	s.byeSent = true
+	s.closed.Store(true)
 	var bye [ControlSize]byte
 	EncodeControl(bye[:], TypeBye, s.clientID)
 	_ = s.conn.SetWriteDeadline(time.Now().Add(100 * time.Millisecond))
@@ -198,11 +270,31 @@ func (s *Session) TakeStats() ClientStats {
 // The receive loop performs zero heap allocations per packet.
 func (s *Session) Run(ctx context.Context, onAudio func(pcm []byte) error) error {
 	var (
-		hasSeq       bool
-		lastSeq      uint32
-		staleRun     int
-		lastStaleSeq uint32
+		hasSeq         bool
+		lastSeq        uint32
+		staleRun       int
+		lastStaleSeq   uint32
+		hasMicState    bool
+		lastMicEnabled bool
 	)
+	deliverMicCtrl := func(enabled bool) {
+		if hasMicState && enabled == lastMicEnabled {
+			return
+		}
+		hasMicState = true
+		lastMicEnabled = enabled
+		s.ctrlMu.Lock()
+		fn := s.onMicCtrl
+		s.ctrlMu.Unlock()
+		if fn != nil {
+			fn(enabled)
+		}
+	}
+	if s.initialMicCtrl != nil {
+		v := *s.initialMicCtrl
+		s.initialMicCtrl = nil
+		deliverMicCtrl(v)
+	}
 	if len(s.initialPayload) > 0 {
 		hasSeq = true
 		lastSeq = s.initialSeq
@@ -280,6 +372,11 @@ func (s *Session) Run(ctx context.Context, onAudio func(pcm []byte) error) error
 				return ctx.Err()
 			}
 			return err
+		}
+
+		if _, enabled, ok := DecodeMicCtrl(buf[:n]); ok {
+			deliverMicCtrl(enabled)
+			continue
 		}
 
 		pktType, seq, epoch, f, payload, ok := DecodeDataPacket(buf[:n])

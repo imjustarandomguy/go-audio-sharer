@@ -47,9 +47,15 @@ type Server struct {
 	reapInterval time.Duration
 	maxPeers     int
 
-	mu     sync.RWMutex
-	peers  map[string]*udpPeer
-	closed bool
+	mu         sync.RWMutex
+	peers      map[string]*udpPeer
+	closed     bool
+	onMediaKey func(key uint8)
+	onMicAudio func(seq uint32, epoch uint16, f Format, pcm []byte)
+
+	micCtrlActive atomic.Bool
+	micWanted     atomic.Bool
+	mediaKeyCh    chan uint8
 
 	subMu sync.Mutex
 	subCh chan audio.CapturedBlock
@@ -87,25 +93,77 @@ func NewServer(conn *net.UDPConn, src AudioSource, format Format, registry *serv
 		reapInterval: defaultReapInterval,
 		maxPeers:     defaultMaxPeers,
 		peers:        make(map[string]*udpPeer),
+		mediaKeyCh:   make(chan uint8, 16),
 		stopCh:       make(chan struct{}),
 	}, nil
 }
 
-// Serve handles incoming client HELLO/BYE packets and fans out audio until
-// Close is called.
+// SetMediaKeyHandler registers a callback invoked asynchronously when a
+// registered client sends a TypeMediaKey packet.
+func (s *Server) SetMediaKeyHandler(fn func(key uint8)) {
+	s.mu.Lock()
+	s.onMediaKey = fn
+	s.mu.Unlock()
+}
+
+// SetMicAudioHandler registers a callback invoked when a registered client
+// sends reverse microphone PCM while mic streaming is wanted.
+// The pcm slice is only valid for the duration of the callback.
+func (s *Server) SetMicAudioHandler(fn func(seq uint32, epoch uint16, f Format, pcm []byte)) {
+	s.mu.Lock()
+	s.onMicAudio = fn
+	s.mu.Unlock()
+	if fn != nil {
+		s.micCtrlActive.Store(true)
+	}
+}
+
+// EnableMicControl marks reverse mic control as enabled so keepalive ACKs
+// piggyback the current mic-wanted state to connected peers.
+func (s *Server) EnableMicControl() {
+	s.micCtrlActive.Store(true)
+}
+
+// SetMicWanted updates whether connected clients should stream reverse
+// microphone audio and immediately notifies all registered peers.
+func (s *Server) SetMicWanted(wanted bool) {
+	s.micCtrlActive.Store(true)
+	s.micWanted.Store(wanted)
+
+	s.mu.RLock()
+	if s.closed || len(s.peers) == 0 {
+		s.mu.RUnlock()
+		return
+	}
+	targets := make([]*net.UDPAddr, 0, len(s.peers))
+	for _, peer := range s.peers {
+		targets = append(targets, peer.addr)
+	}
+	s.mu.RUnlock()
+
+	var ctrl [MicCtrlSize]byte
+	EncodeMicCtrl(ctrl[:], s.epoch, wanted)
+	for _, addr := range targets {
+		_, _ = s.conn.WriteToUDP(ctrl[:], addr)
+	}
+}
+
+// Serve handles incoming client control, media-key, and reverse-mic packets
+// and fans out audio until Close is called.
 func (s *Server) Serve() error {
-	// Register reapLoop under s.mu after checking s.closed so Close() calling
-	// s.wg.Wait() can never race with s.wg.Add(1).
+	// Register background goroutines under s.mu after checking s.closed so
+	// Close() calling s.wg.Wait() can never race with s.wg.Add().
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return nil
 	}
-	s.wg.Add(1)
+	s.wg.Add(2)
 	s.mu.Unlock()
 	go s.reapLoop()
+	go s.mediaKeyLoop()
 
-	buf := make([]byte, 64)
+	buf := make([]byte, 2048)
 	var ackBuf [DataHeaderSize]byte
 	for {
 		n, raddr, err := s.conn.ReadFromUDP(buf)
@@ -127,18 +185,83 @@ func (s *Server) Serve() error {
 			continue
 		}
 
-		pktType, clientID, ok := DecodeControl(buf[:n])
-		if !ok {
+		if n < 4 || buf[0] != Magic0 || buf[1] != Magic1 || buf[2] != ProtocolVersion {
 			continue
 		}
 
-		switch pktType {
-		case TypeHello:
-			s.handleHello(raddr, clientID, &ackBuf)
-		case TypeBye:
-			s.handleBye(raddr, clientID)
+		switch buf[3] {
+		case TypeHello, TypeBye:
+			pktType, clientID, ok := DecodeControl(buf[:n])
+			if !ok {
+				continue
+			}
+			if pktType == TypeHello {
+				s.handleHello(raddr, clientID, &ackBuf)
+			} else {
+				s.handleBye(raddr, clientID)
+			}
+		case TypeMediaKey:
+			clientID, key, ok := DecodeMediaKey(buf[:n])
+			if !ok {
+				continue
+			}
+			s.handleMediaKey(raddr, clientID, key)
+		case TypeMicAudio:
+			seq, epoch, f, payload, ok := DecodeMicAudioPacket(buf[:n])
+			if !ok {
+				continue
+			}
+			s.handleMicAudio(raddr, seq, epoch, f, payload)
 		}
 	}
+}
+
+func (s *Server) mediaKeyLoop() {
+	defer s.wg.Done()
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case key := <-s.mediaKeyCh:
+			s.mu.RLock()
+			fn := s.onMediaKey
+			s.mu.RUnlock()
+			if fn != nil {
+				fn(key)
+			}
+		}
+	}
+}
+
+func (s *Server) handleMediaKey(raddr *net.UDPAddr, clientID uint64, key uint8) {
+	addrKey := raddr.String()
+	s.mu.RLock()
+	peer, exists := s.peers[addrKey]
+	valid := !s.closed && exists && peer.clientID == clientID && s.onMediaKey != nil
+	s.mu.RUnlock()
+	if !valid {
+		return
+	}
+	select {
+	case s.mediaKeyCh <- key:
+	default:
+	}
+}
+
+func (s *Server) handleMicAudio(raddr *net.UDPAddr, seq uint32, epoch uint16, f Format, payload []byte) {
+	if !s.micWanted.Load() || len(payload) == 0 {
+		return
+	}
+	addrKey := raddr.String()
+	s.mu.RLock()
+	_, exists := s.peers[addrKey]
+	fn := s.onMicAudio
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed || !exists || fn == nil {
+		return
+	}
+	fn(seq, epoch, f, payload)
 }
 
 func (s *Server) handleHello(raddr *net.UDPAddr, clientID uint64, ackBuf *[DataHeaderSize]byte) {
@@ -184,6 +307,14 @@ func (s *Server) handleHello(raddr *net.UDPAddr, clientID uint64, ackBuf *[DataH
 	// and idle keepalives reset the client read deadline.
 	EncodeDataHeader(ackBuf[:], TypeAck, 0, s.epoch, s.format)
 	_, _ = s.conn.WriteToUDP(ackBuf[:], raddr)
+
+	// Piggyback current mic-wanted state when virtual mic control is active so
+	// lost TypeMicCtrl transition packets self-heal on the next keepalive.
+	if s.micCtrlActive.Load() {
+		var micCtrl [MicCtrlSize]byte
+		EncodeMicCtrl(micCtrl[:], s.epoch, s.micWanted.Load())
+		_, _ = s.conn.WriteToUDP(micCtrl[:], raddr)
+	}
 }
 
 func (s *Server) handleBye(raddr *net.UDPAddr, clientID uint64) {
