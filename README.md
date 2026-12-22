@@ -199,7 +199,9 @@ You can use a second Linux machine (such as a laptop wired to speakers and/or pa
    - Watches `pactl subscribe` / `pactl list source-outputs` and only tells the client to enable its microphone while a real app (e.g. Discord, browser call) is actively recording from **Audio Sharer Mic** (ignoring desktop VU peak meters and debouncing brief stops).
    - Dispatches incoming media keys (`PlayPause`, `Next`, `Previous`, `Stop`) over session D-Bus to active MPRIS2 media players.
 2. **Client**: run `./audio_client -no-tray -server <ip>:5001 -media-keys -mic -device "<output>"`.
-   - Registers an MPRIS2 player (`org.mpris.MediaPlayer2.audio_sharer_client`) with `PlaybackStatus: Playing` while connected so GNOME/KDE/BlueZ automatically route Bluetooth AVRCP earbud buttons back to the server.
+   - Registers an MPRIS2 player (`org.mpris.MediaPlayer2.audio_sharer_client`) with `PlaybackStatus: Playing` while connected, and if permitted, exclusively grabs the matching Bluetooth headset's AVRCP evdev input device (`EVIOCGRAB` on `*(AVRCP)`) while streaming so earbud buttons take priority over local media players (`mpv`, browser tabs, etc.) without touching your keyboard or remote.
+   - To allow non-root exclusive AVRCP grab on Linux (without adding yourself to the `input` group), install a narrow udev rule on the client machine:
+     `SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*(AVRCP)", TAG+="uaccess"`
    - When the server requests mic audio, switches the matching Bluetooth card (if `-bt-auto-profile` is enabled) to a headset HFP profile (`headset-head-unit-msbc` / `headset-head-unit`), streams 16 kHz mono 16-bit PCM back over the same UDP socket, and restores the saved A2DP profile as soon as recording stops or the client exits.
 3. **Desktop Shortcut Helper (`scripts/remote-audio-switch`)**:
    - Bind `scripts/remote-audio-switch speakers` (e.g. `F6`) and `scripts/remote-audio-switch earbuds` (e.g. `F10`) in KDE/GNOME shortcuts.

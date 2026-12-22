@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/godbus/dbus/v5/introspect"
@@ -21,21 +22,27 @@ const (
 	mprisPlayerIface = "org.mpris.MediaPlayer2.Player"
 	mprisBaseBusName = "org.mpris.MediaPlayer2.audio_sharer_client"
 	mprisTrackID     = dbus.ObjectPath("/org/mpris/MediaPlayer2/AudioSharer/Track/1")
+	crossSourceDedup = 150 * time.Millisecond
 )
 
-// Receiver exposes a lightweight MPRIS2 D-Bus media player on Linux so desktop
-// environments and BlueZ AVRCP automatically route Bluetooth earbud media keys
-// (Play/Pause/Next/Previous/Stop) to the audio client without root or evdev.
+// Receiver exposes a lightweight MPRIS2 D-Bus media player on Linux and, when
+// permitted, exclusively grabs the Bluetooth headset's AVRCP evdev input device
+// while streaming so earbud media buttons take priority over local players.
 type Receiver struct {
 	conn    *dbus.Conn
 	busName string
 	props   *prop.Properties
+	grabber *avrcpGrabber
 
-	mu     sync.Mutex
-	onKey  func(key uint8)
-	active bool
-	closed bool
-	once   sync.Once
+	mu         sync.Mutex
+	onKey      func(key uint8)
+	deviceHint string
+	active     bool
+	closed     bool
+	lastKey    uint8
+	lastSource string
+	lastEmit   time.Time
+	once       sync.Once
 }
 
 type mprisRoot struct{}
@@ -47,15 +54,29 @@ type mprisPlayer struct {
 	r *Receiver
 }
 
-func (p mprisPlayer) emit(key uint8) *dbus.Error {
-	p.r.mu.Lock()
-	fn := p.r.onKey
-	closed := p.r.closed
-	p.r.mu.Unlock()
-	log.Printf("MPRIS2 media key received: %s", udpstream.MediaKeyName(key))
+func (r *Receiver) emitFrom(source string, key uint8) {
+	now := time.Now()
+	r.mu.Lock()
+	fn := r.onKey
+	closed := r.closed
+	dup := !closed && r.lastKey == key && r.lastSource != "" && r.lastSource != source && now.Sub(r.lastEmit) < crossSourceDedup
+	if !dup {
+		r.lastKey = key
+		r.lastSource = source
+		r.lastEmit = now
+	}
+	r.mu.Unlock()
+	if dup {
+		return
+	}
+	log.Printf("%s media key received: %s", source, udpstream.MediaKeyName(key))
 	if !closed && fn != nil {
 		fn(key)
 	}
+}
+
+func (p mprisPlayer) emit(key uint8) *dbus.Error {
+	p.r.emitFrom("MPRIS2", key)
 	return nil
 }
 
@@ -83,6 +104,9 @@ func NewReceiver(onKey func(key uint8)) (*Receiver, error) {
 		conn:  conn,
 		onKey: onKey,
 	}
+	r.grabber = newAVRCPGrabber(func(key uint8) {
+		r.emitFrom("AVRCP evdev", key)
+	})
 
 	rootObj := mprisRoot{}
 	playerObj := mprisPlayer{r: r}
@@ -203,8 +227,20 @@ func (r *Receiver) SetHandler(onKey func(key uint8)) {
 	r.mu.Unlock()
 }
 
+// SetDeviceHint records the active playback device name so the AVRCP evdev
+// grabber matches only the corresponding Bluetooth headset/earbuds.
+func (r *Receiver) SetDeviceHint(name string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.deviceHint = name
+	r.mu.Unlock()
+}
+
 // SetActive toggles the advertised MPRIS2 PlaybackStatus between "Playing"
-// (while streaming so AVRCP/media buttons route here) and "Stopped".
+// (while streaming so AVRCP/media buttons route here) and "Stopped", and
+// starts/stops the exclusive AVRCP evdev grab.
 func (r *Receiver) SetActive(active bool) {
 	if r == nil {
 		return
@@ -216,7 +252,17 @@ func (r *Receiver) SetActive(active bool) {
 	}
 	r.active = active
 	props := r.props
+	grabber := r.grabber
+	hint := r.deviceHint
 	r.mu.Unlock()
+
+	if grabber != nil {
+		if active {
+			grabber.Start(hint)
+		} else {
+			grabber.Stop()
+		}
+	}
 
 	if props != nil {
 		status := "Stopped"
@@ -227,7 +273,8 @@ func (r *Receiver) SetActive(active bool) {
 	}
 }
 
-// Close unregisters the MPRIS2 D-Bus service and closes its session connection.
+// Close unregisters the MPRIS2 D-Bus service, releases any AVRCP evdev grab,
+// and closes the session connection.
 func (r *Receiver) Close() {
 	if r == nil {
 		return
@@ -237,10 +284,14 @@ func (r *Receiver) Close() {
 		r.closed = true
 		r.onKey = nil
 		props := r.props
+		grabber := r.grabber
 		conn := r.conn
 		busName := r.busName
 		r.mu.Unlock()
 
+		if grabber != nil {
+			grabber.Stop()
+		}
 		if props != nil {
 			props.SetMust(mprisPlayerIface, "PlaybackStatus", "Stopped")
 		}

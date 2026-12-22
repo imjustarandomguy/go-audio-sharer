@@ -355,9 +355,15 @@ func (a *App) connectAndStream(ctx context.Context, onConnected func()) error {
 				log.Printf("Failed to send media key %s: %v", udpstream.MediaKeyName(key), err)
 			}
 		})
+		hint := p.DeviceName()
+		if hint == "" {
+			hint = cfg.Device
+		}
+		mkRecv.SetDeviceHint(hint)
 		mkRecv.SetActive(true)
 		defer func() {
 			mkRecv.SetActive(false)
+			mkRecv.SetDeviceHint("")
 			mkRecv.SetHandler(nil)
 		}()
 	}

@@ -3,6 +3,8 @@
 package mediakey
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -108,6 +110,87 @@ func TestMprisPlayerEmitsMappedKeys(t *testing.T) {
 		udpstream.MediaKeyPrevious,
 		udpstream.MediaKeyStop,
 	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("emitted keys = %v, want %v", got, want)
+	}
+}
+
+func TestMapEvdevKey(t *testing.T) {
+	tests := []struct {
+		code uint16
+		want uint8
+		ok   bool
+	}{
+		{keyPlayPause, udpstream.MediaKeyPlayPause, true},
+		{keyPlayCD, udpstream.MediaKeyPlayPause, true},
+		{keyPauseCD, udpstream.MediaKeyPlayPause, true},
+		{keyPlay, udpstream.MediaKeyPlayPause, true},
+		{keyPause, udpstream.MediaKeyPlayPause, true},
+		{keyNextSong, udpstream.MediaKeyNext, true},
+		{keyPreviousSong, udpstream.MediaKeyPrevious, true},
+		{keyStopCD, udpstream.MediaKeyStop, true},
+		{115, 0, false}, // KEY_VOLUMEUP ignored
+	}
+	for _, tc := range tests {
+		got, ok := mapEvdevKey(tc.code)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("mapEvdevKey(%d) = (%d, %v), want (%d, %v)", tc.code, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestMatchesDeviceHintAndFindAVRCP(t *testing.T) {
+	if !matchesDeviceHint("Headset Pro (AVRCP)", "Headset Pro") {
+		t.Fatal("expected exact base match")
+	}
+	if !matchesDeviceHint("Headset Pro (AVRCP)", "Headset") {
+		t.Fatal("expected substring hint match")
+	}
+	if !matchesDeviceHint("Headset Pro (AVRCP)", "") {
+		t.Fatal("expected empty hint to match any AVRCP device")
+	}
+	if matchesDeviceHint("Headset Pro (AVRCP)", "USB-C Speakers") {
+		t.Fatal("did not expect non-matching playback device to match")
+	}
+	if matchesDeviceHint("AT Translated Set 2 keyboard", "") {
+		t.Fatal("did not expect non-AVRCP keyboard to match")
+	}
+
+	root := t.TempDir()
+	kbd := filepath.Join(root, "event0", "device")
+	avrcp := filepath.Join(root, "event23", "device")
+	if err := os.MkdirAll(kbd, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(avrcp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kbd, "name"), []byte("USB Keyboard\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(avrcp, "name"), []byte("Bluetooth Earbuds (AVRCP)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	dev, ok := findAVRCPDevice(root, "Bluetooth Earbuds")
+	if !ok || dev.devPath != "/dev/input/event23" {
+		t.Fatalf("findAVRCPDevice = (%+v, %v), want /dev/input/event23", dev, ok)
+	}
+	if _, ok := findAVRCPDevice(root, "USB-C DAC"); ok {
+		t.Fatal("expected no match for unrelated USB-C DAC hint")
+	}
+}
+
+func TestCrossSourceDedup(t *testing.T) {
+	var got []uint8
+	r := &Receiver{
+		onKey: func(k uint8) { got = append(got, k) },
+	}
+	r.emitFrom("AVRCP evdev", udpstream.MediaKeyPlayPause)
+	r.emitFrom("MPRIS2", udpstream.MediaKeyPlayPause) // duplicate from second source within window
+	r.emitFrom("AVRCP evdev", udpstream.MediaKeyPlayPause) // legitimate second tap from same source
+
+	want := []uint8{udpstream.MediaKeyPlayPause, udpstream.MediaKeyPlayPause}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("emitted keys = %v, want %v", got, want)
 	}
