@@ -50,6 +50,7 @@ LAPTOP_CLIENT_BIN="${LAPTOP_CLIENT_BIN:-}"
 REMOTE_SINK_NAME="${REMOTE_SINK_NAME:-audio_sharer_remote}"
 REMOTE_SINK_DESC="${REMOTE_SINK_DESC:-Remote Audio}"
 WATCHER_PID_FILE="${WATCHER_PID_FILE:-/tmp/remote-audio-watcher.pid}"
+WATCHER_UNIT="${WATCHER_UNIT:-remote-audio-watcher.service}"
 PREV_SINK_FILE="${PREV_SINK_FILE:-/tmp/remote-audio-prev-sink}"
 
 SSH_OPTS=(
@@ -68,6 +69,10 @@ notify() {
 }
 
 stop_watcher() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user stop "$WATCHER_UNIT" 2>/dev/null || true
+    systemctl --user reset-failed "$WATCHER_UNIT" 2>/dev/null || true
+  fi
   if [[ -f "$WATCHER_PID_FILE" ]]; then
     local old_pid
     old_pid="$(cat "$WATCHER_PID_FILE" 2>/dev/null || true)"
@@ -297,41 +302,62 @@ nohup "$client_bin" "${args[@]}" >/tmp/audio_client.log 2>&1 </dev/null &
 REMOTE_EOF
 }
 
+run_sink_watcher() {
+  local pactl_pid=""
+  cleanup() {
+    if [[ -n "$pactl_pid" ]]; then
+      kill "$pactl_pid" 2>/dev/null || true
+    fi
+    # Only remove PID file if it still belongs to us.
+    if [[ -f "$WATCHER_PID_FILE" && "$(cat "$WATCHER_PID_FILE" 2>/dev/null || true)" == "$BASHPID" ]]; then
+      rm -f "$WATCHER_PID_FILE"
+    fi
+  }
+  trap cleanup EXIT TERM INT
+
+  # Wait briefly for PipeWire default sink events to settle after switching.
+  sleep 0.5
+
+  coproc PACTL_SUB { exec pactl subscribe; }
+  pactl_pid="$PACTL_SUB_PID"
+
+  local line current_sink
+  while IFS= read -r -u "${PACTL_SUB[0]}" line; do
+    case "$line" in
+      *"on server"*|*"on sink"*)
+        current_sink="$(pactl get-default-sink 2>/dev/null || true)"
+        if [[ -n "$current_sink" && "$current_sink" != "$REMOTE_SINK_NAME" ]]; then
+          rm -f "$PREV_SINK_FILE"
+          ssh -o BatchMode=yes -o ConnectTimeout=2 "$LAPTOP_SSH" \
+            'pkill -TERM -x audio_client 2>/dev/null || true' >/dev/null 2>&1 || true
+          exit 0
+        fi
+        ;;
+    esac
+  done
+}
+
 spawn_sink_watcher() {
   stop_watcher
 
+  local self_path
+  self_path="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+
+  # Launch in its own detached systemd user unit when available so launching
+  # from a DE shortcut (which runs inside a transient cgroup) doesn't kill the
+  # watcher when this script exits.
+  if command -v systemd-run >/dev/null 2>&1; then
+    if systemd-run --user --quiet --collect \
+      --unit="$WATCHER_UNIT" \
+      --description="Audio Sharer Remote Sink Watcher" \
+      --setenv="REMOTE_AUDIO_CONFIG=$REMOTE_AUDIO_CONFIG" \
+      "$self_path" _watch >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+
   (
-    pactl_pid=""
-    cleanup() {
-      if [[ -n "$pactl_pid" ]]; then
-        kill "$pactl_pid" 2>/dev/null || true
-      fi
-      # Only remove PID file if it still belongs to us.
-      if [[ -f "$WATCHER_PID_FILE" && "$(cat "$WATCHER_PID_FILE" 2>/dev/null || true)" == "$BASHPID" ]]; then
-        rm -f "$WATCHER_PID_FILE"
-      fi
-    }
-    trap cleanup EXIT TERM INT
-
-    # Wait briefly for PipeWire default sink events to settle after switching.
-    sleep 0.5
-
-    coproc PACTL_SUB { exec pactl subscribe; }
-    pactl_pid="$PACTL_SUB_PID"
-
-    while IFS= read -r -u "${PACTL_SUB[0]}" line; do
-      case "$line" in
-        *"on server"*|*"on sink"*)
-          current_sink="$(pactl get-default-sink 2>/dev/null || true)"
-          if [[ -n "$current_sink" && "$current_sink" != "$REMOTE_SINK_NAME" ]]; then
-            rm -f "$PREV_SINK_FILE"
-            ssh -o BatchMode=yes -o ConnectTimeout=2 "$LAPTOP_SSH" \
-              'pkill -TERM -x audio_client 2>/dev/null || true' >/dev/null 2>&1 || true
-            exit 0
-          fi
-          ;;
-      esac
-    done
+    run_sink_watcher
   ) >/dev/null 2>&1 </dev/null &
 
   echo "$!" > "$WATCHER_PID_FILE"
@@ -386,6 +412,10 @@ main() {
       stop_remote_client
       restore_previous_sink
       notify "Remote Audio" "Stopped remote audio client"
+      ;;
+    _watch)
+      require_config 0
+      run_sink_watcher
       ;;
     -h|--help|help|"")
       usage
