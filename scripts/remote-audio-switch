@@ -19,7 +19,7 @@
 # Usage:
 #   remote-audio-switch speakers   # Route audio to remote speakers (e.g. bind to F6)
 #   remote-audio-switch earbuds    # Route audio to remote Bluetooth earbuds (e.g. bind to F10)
-#   remote-audio-switch stop       # Stop remote audio_client & watcher
+#   remote-audio-switch stop       # Stop remote audio_client, watcher & restore previous sink
 set -euo pipefail
 
 # --- Optional local config file (kept outside git) ---
@@ -50,6 +50,7 @@ LAPTOP_CLIENT_BIN="${LAPTOP_CLIENT_BIN:-}"
 REMOTE_SINK_NAME="${REMOTE_SINK_NAME:-audio_sharer_remote}"
 REMOTE_SINK_DESC="${REMOTE_SINK_DESC:-Remote Audio}"
 WATCHER_PID_FILE="${WATCHER_PID_FILE:-/tmp/remote-audio-watcher.pid}"
+PREV_SINK_FILE="${PREV_SINK_FILE:-/tmp/remote-audio-prev-sink}"
 
 SSH_OPTS=(
   -o BatchMode=yes
@@ -139,6 +140,12 @@ wake_laptop_if_needed() {
 }
 
 ensure_remote_null_sink() {
+  local current_sink
+  current_sink="$(pactl get-default-sink 2>/dev/null || true)"
+  if [[ -n "$current_sink" && "$current_sink" != "$REMOTE_SINK_NAME" && "$current_sink" != "audio_sharer_mic_sink" ]]; then
+    printf '%s\n' "$current_sink" > "$PREV_SINK_FILE"
+  fi
+
   if ! pactl list short sinks | awk '{print $2}' | grep -Fxq "$REMOTE_SINK_NAME"; then
     pactl load-module module-null-sink \
       "sink_name=${REMOTE_SINK_NAME}" \
@@ -157,6 +164,41 @@ ensure_remote_null_sink() {
       pactl move-sink-input "$idx" "$REMOTE_SINK_NAME" 2>/dev/null || true
     fi
   done < <(pactl list short sink-inputs 2>/dev/null || true)
+}
+
+restore_previous_sink() {
+  local saved_sink=""
+  if [[ -f "$PREV_SINK_FILE" ]]; then
+    saved_sink="$(cat "$PREV_SINK_FILE" 2>/dev/null || true)"
+    rm -f "$PREV_SINK_FILE"
+  fi
+
+  local current_sink
+  current_sink="$(pactl get-default-sink 2>/dev/null || true)"
+  if [[ "$current_sink" != "$REMOTE_SINK_NAME" ]]; then
+    return 0
+  fi
+
+  local target_sink=""
+  if [[ -n "$saved_sink" ]] && pactl list short sinks 2>/dev/null | awk '{print $2}' | grep -Fxq "$saved_sink"; then
+    target_sink="$saved_sink"
+  else
+    target_sink="$(pactl list short sinks 2>/dev/null | awk -v r="$REMOTE_SINK_NAME" '$2 != r && $2 != "audio_sharer_mic_sink" {print $2; exit}' || true)"
+  fi
+
+  [[ -z "$target_sink" ]] && return 0
+
+  pactl set-default-sink "$target_sink"
+
+  local remote_sink_id idx sink_id
+  remote_sink_id="$(pactl list short sinks 2>/dev/null | awk -v r="$REMOTE_SINK_NAME" '$2==r{print $1; exit}' || true)"
+  if [[ -n "$remote_sink_id" ]]; then
+    while read -r idx sink_id _; do
+      if [[ -n "$idx" && "$sink_id" == "$remote_sink_id" ]]; then
+        pactl move-sink-input "$idx" "$target_sink" 2>/dev/null || true
+      fi
+    done < <(pactl list short sink-inputs 2>/dev/null || true)
+  fi
 }
 
 stop_remote_client() {
@@ -282,6 +324,7 @@ spawn_sink_watcher() {
         *"on server"*|*"on sink"*)
           current_sink="$(pactl get-default-sink 2>/dev/null || true)"
           if [[ -n "$current_sink" && "$current_sink" != "$REMOTE_SINK_NAME" ]]; then
+            rm -f "$PREV_SINK_FILE"
             ssh -o BatchMode=yes -o ConnectTimeout=2 "$LAPTOP_SSH" \
               'pkill -TERM -x audio_client 2>/dev/null || true' >/dev/null 2>&1 || true
             exit 0
@@ -301,7 +344,7 @@ Usage: $(basename "$0") <speakers|earbuds|stop>
 Commands:
   speakers   Route PC audio to silent null sink and stream to remote Wall Speakers ($WALL_SPEAKER_DEVICE)
   earbuds    Route PC audio to silent null sink and stream to remote Bluetooth Earbuds ($EARBUDS_DEVICE)
-  stop       Stop local watcher and remote audio_client
+  stop       Stop local watcher, stop remote audio_client, and restore previous sink
 EOF
 }
 
@@ -341,6 +384,7 @@ main() {
       require_config 0
       stop_watcher
       stop_remote_client
+      restore_previous_sink
       notify "Remote Audio" "Stopped remote audio client"
       ;;
     -h|--help|help|"")
