@@ -12,6 +12,7 @@ import (
 	"go-audio-sharer/internal/mediakey"
 	"go-audio-sharer/internal/mic"
 	"go-audio-sharer/internal/netutil"
+	"go-audio-sharer/internal/power"
 	"go-audio-sharer/internal/udpstream"
 )
 
@@ -382,6 +383,9 @@ func (a *App) connectAndStream(ctx context.Context, onConnected func()) error {
 		defer micCtrl.Close()
 		sess.SetMicCtrlHandler(micCtrl.SetWanted)
 	}
+
+	sleepInhib := power.Acquire("Audio Sharer", "Streaming remote audio")
+	defer sleepInhib.Release()
 
 	a.updateStatus("Connected")
 	if onConnected != nil {
