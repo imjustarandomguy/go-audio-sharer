@@ -267,14 +267,20 @@ if [[ "$mode" == "earbuds" && -n "$bt_mac" ]] && command -v bluetoothctl >/dev/n
     fi
   }
   if ! have_earbuds_sink; then
-    # Prefer classic BR/EDR so dual-mode earbuds don't get stuck LE-only (no A2DP sink).
+    # Prefer classic BR/EDR A2DP so dual-mode earbuds don't stay LE-only (no audio sink).
     bluetoothctl bearer "$bt_mac" bredr >/dev/null 2>&1 || true
-    bt_info="$(bluetoothctl info "$bt_mac" 2>/dev/null || true)"
-    if grep -q "LE.Connected: yes" <<<"$bt_info" && grep -q "BREDR.Connected: no" <<<"$bt_info"; then
-      bluetoothctl disconnect "$bt_mac" >/dev/null 2>&1 || true
-      sleep 0.5
+    dev_path="/org/bluez/hci0/dev_${bt_mac//:/_}"
+    if command -v busctl >/dev/null 2>&1; then
+      busctl call org.bluez "$dev_path" org.bluez.Device1 ConnectProfile s "0000110b-0000-1000-8000-00805f9b34fb" >/dev/null 2>&1 || true
     fi
-    bluetoothctl connect "$bt_mac" >/dev/null 2>&1 || true
+    if ! have_earbuds_sink; then
+      bt_info="$(bluetoothctl info "$bt_mac" 2>/dev/null || true)"
+      if grep -q "LE.Connected: yes" <<<"$bt_info" && grep -q "BREDR.Connected: no" <<<"$bt_info"; then
+        bluetoothctl disconnect "$bt_mac" >/dev/null 2>&1 || true
+        sleep 0.5
+      fi
+      bluetoothctl connect "$bt_mac" >/dev/null 2>&1 || true
+    fi
     for _ in 1 2 3 4 5 6 7 8; do
       if have_earbuds_sink; then
         break
