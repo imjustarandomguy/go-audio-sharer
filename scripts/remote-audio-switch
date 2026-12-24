@@ -257,15 +257,35 @@ else
   exit 1
 fi
 
-# Connect Bluetooth earbuds if configured.
+# Connect Bluetooth earbuds (BR/EDR audio) if configured and sink isn't ready yet.
 if [[ "$mode" == "earbuds" && -n "$bt_mac" ]] && command -v bluetoothctl >/dev/null 2>&1; then
-  bluetoothctl connect "$bt_mac" >/dev/null 2>&1 || true
-  for _ in 1 2 3 4 5 6 7 8; do
-    if pactl list sinks 2>/dev/null | grep -qi -- "$target_device"; then
-      break
+  have_earbuds_sink() {
+    if [[ -n "$target_device" ]]; then
+      pactl list sinks 2>/dev/null | grep -qi -- "$target_device"
+    else
+      bluetoothctl info "$bt_mac" 2>/dev/null | grep -q "BREDR.Connected: yes"
     fi
-    sleep 1
-  done
+  }
+  if ! have_earbuds_sink; then
+    # Prefer classic BR/EDR so dual-mode earbuds don't get stuck LE-only (no A2DP sink).
+    bluetoothctl bearer "$bt_mac" bredr >/dev/null 2>&1 || true
+    bt_info="$(bluetoothctl info "$bt_mac" 2>/dev/null || true)"
+    if grep -q "LE.Connected: yes" <<<"$bt_info" && grep -q "BREDR.Connected: no" <<<"$bt_info"; then
+      bluetoothctl disconnect "$bt_mac" >/dev/null 2>&1 || true
+      sleep 0.5
+    fi
+    bluetoothctl connect "$bt_mac" >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6 7 8; do
+      if have_earbuds_sink; then
+        break
+      fi
+      sleep 1
+    done
+    if ! have_earbuds_sink; then
+      echo "error: earbuds audio sink not available on remote host (check Bluetooth / Multipoint)" >&2
+      exit 2
+    fi
+  fi
 fi
 
 # Stop any running audio_client cleanly before launching the new target.
@@ -303,10 +323,10 @@ REMOTE_EOF
 }
 
 run_sink_watcher() {
-  local pactl_pid=""
+  WATCHER_PACTL_PID=""
   cleanup() {
-    if [[ -n "$pactl_pid" ]]; then
-      kill "$pactl_pid" 2>/dev/null || true
+    if [[ -n "${WATCHER_PACTL_PID:-}" ]]; then
+      kill "$WATCHER_PACTL_PID" 2>/dev/null || true
     fi
     # Only remove PID file if it still belongs to us.
     if [[ -f "$WATCHER_PID_FILE" && "$(cat "$WATCHER_PID_FILE" 2>/dev/null || true)" == "$BASHPID" ]]; then
@@ -319,7 +339,7 @@ run_sink_watcher() {
   sleep 0.5
 
   coproc PACTL_SUB { exec pactl subscribe; }
-  pactl_pid="$PACTL_SUB_PID"
+  WATCHER_PACTL_PID="$PACTL_SUB_PID"
 
   local line current_sink
   while IFS= read -r -u "${PACTL_SUB[0]}" line; do
@@ -392,8 +412,12 @@ main() {
       require_config 1
       stop_watcher
       ensure_remote_null_sink
-      wake_laptop_if_needed
-      start_remote_client "speakers" "$WALL_SPEAKER_DEVICE" ""
+      if ! wake_laptop_if_needed || ! start_remote_client "speakers" "$WALL_SPEAKER_DEVICE" ""; then
+        stop_remote_client
+        restore_previous_sink
+        notify "Remote Audio" "Failed to start remote Speakers stream"
+        exit 1
+      fi
       spawn_sink_watcher
       notify "Remote Audio" "Streaming to Speakers (${WALL_SPEAKER_DEVICE:-default})"
       ;;
@@ -401,8 +425,12 @@ main() {
       require_config 1
       stop_watcher
       ensure_remote_null_sink
-      wake_laptop_if_needed
-      start_remote_client "earbuds" "$EARBUDS_DEVICE" "$EARBUDS_MAC"
+      if ! wake_laptop_if_needed || ! start_remote_client "earbuds" "$EARBUDS_DEVICE" "$EARBUDS_MAC"; then
+        stop_remote_client
+        restore_previous_sink
+        notify "Remote Audio" "Earbuds not connected on laptop (check Bluetooth / Multipoint)"
+        exit 1
+      fi
       spawn_sink_watcher
       notify "Remote Audio" "Streaming to Bluetooth Earbuds (${EARBUDS_DEVICE:-default})"
       ;;
