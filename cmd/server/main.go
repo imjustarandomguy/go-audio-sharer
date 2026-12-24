@@ -20,6 +20,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"go-audio-sharer/internal/audio"
+	"go-audio-sharer/internal/config"
 	"go-audio-sharer/internal/mediakey"
 	"go-audio-sharer/internal/mic"
 	"go-audio-sharer/internal/server"
@@ -152,7 +153,8 @@ func wsStreamAudio(recorder *audio.Recorder, registry *server.ConnRegistry, conf
 func main() {
 	port := flag.String("port", "5001", "UDP port to listen on")
 	bind := flag.String("bind", "", "Optional IP address to bind the UDP listener to (useful on multi-homed hosts)")
-	bufferMs := flag.Int("buffer-ms", 10, "Buffer size in milliseconds")
+	bufferMs := flag.Int("buffer-ms", 10, "Capture buffer size in milliseconds (overrides preset capture buffer when set explicitly)")
+	latencyModeFlag := flag.String("latency-mode", "", "Latency preset: turbo, low, normal, or smooth (empty = use saved config)")
 	sampleRate := flag.Int("rate", 48000, "Sample rate")
 	channels := flag.Int("channels", 2, "Number of channels")
 	device := flag.String("device", "", "Audio device name to loopback from (optional)")
@@ -161,6 +163,33 @@ func main() {
 	virtualMic := flag.Bool("virtual-mic", false, "Create a PipeWire/PulseAudio virtual microphone ('Audio Sharer Mic') and request reverse mic audio from connected clients on demand (Linux)")
 	mediaKeys := flag.Bool("media-keys", true, "Dispatch incoming remote media key commands to local MPRIS2 media players (Linux)")
 	flag.Parse()
+
+	explicitFlags := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) {
+		explicitFlags[f.Name] = true
+	})
+
+	srvCfg, err := config.LoadServer()
+	if err != nil {
+		log.Printf("Warning: could not load server config: %v", err)
+	}
+	activeProfile, ok := audio.ParseLatencyMode(srvCfg.LatencyMode)
+	if !ok {
+		activeProfile = audio.ProfileForMode(audio.LatencyModeLow)
+	}
+	if *latencyModeFlag != "" {
+		if p, ok := audio.ParseLatencyMode(*latencyModeFlag); ok {
+			activeProfile = p
+		} else {
+			log.Fatalf("invalid -latency-mode %q (expected: turbo, low, normal, smooth)", *latencyModeFlag)
+		}
+	}
+	var profileMu sync.Mutex
+	getProfile := func() audio.LatencyProfile {
+		profileMu.Lock()
+		defer profileMu.Unlock()
+		return activeProfile
+	}
 
 	listenPort := strings.TrimPrefix(strings.TrimSpace(*port), ":")
 	udpAddrStr := net.JoinHostPort(strings.TrimSpace(*bind), listenPort)
@@ -179,17 +208,23 @@ func main() {
 		udpDisplay = "127.0.0.1" + udpDisplay
 	}
 
-	config := audio.Config{
-		SampleRate:    *sampleRate,
-		Channels:      *channels,
-		BitsPerSample: 16,
-		BufferMs:      *bufferMs,
-		Device:        *device,
+	capBufMs := activeProfile.ServerBufferMs
+	if explicitFlags["buffer-ms"] {
+		capBufMs = *bufferMs
+	}
+	audioCfg := audio.Config{
+		SampleRate:     *sampleRate,
+		Channels:       *channels,
+		BitsPerSample:  16,
+		BufferMs:       capBufMs,
+		Periods:        activeProfile.ServerPeriods,
+		PulseLatencyMs: activeProfile.PulseLatencyMs,
+		Device:         *device,
 	}
 
-	log.Printf("Starting server with config: %+v", config)
+	log.Printf("Starting server with latency mode %q and config: %+v", activeProfile.Name, audioCfg)
 
-	recorder, err := audio.NewRecorder(config)
+	recorder, err := audio.NewRecorder(audioCfg)
 	if err != nil {
 		log.Fatalf("failed to initialize recorder: %v", err)
 	}
@@ -197,13 +232,14 @@ func main() {
 
 	registry := server.NewConnRegistry()
 	udpServer, err := udpstream.NewServer(udpConn, recorder, udpstream.Format{
-		SampleRate:    config.SampleRate,
-		Channels:      config.Channels,
-		BitsPerSample: config.BitsPerSample,
+		SampleRate:    audioCfg.SampleRate,
+		Channels:      audioCfg.Channels,
+		BitsPerSample: audioCfg.BitsPerSample,
 	}, registry)
 	if err != nil {
 		log.Fatalf("failed to initialize UDP server: %v", err)
 	}
+	udpServer.SetLatencyMode(uint8(activeProfile.Mode))
 
 	var mkDisp *mediakey.Dispatcher
 	if *mediaKeys {
@@ -229,7 +265,7 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/ws", wsStreamAudio(recorder, registry, config))
+	mux.HandleFunc("/ws", wsStreamAudio(recorder, registry, audioCfg))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(webpage.IndexHTML))
@@ -253,7 +289,7 @@ func main() {
 	}()
 
 	// Periodically log capture/broadcast glitches (silent when healthy).
-	gapThreshold := max(50*time.Millisecond, 2*time.Duration(config.BufferMs)*time.Millisecond)
+	gapThreshold := max(50*time.Millisecond, 2*time.Duration(audioCfg.BufferMs)*time.Millisecond)
 	statsStop := make(chan struct{})
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
@@ -390,6 +426,24 @@ func main() {
 				recorder.SetDevice("")
 				safeRebuild(&rebuildMu, rebuild)
 			})
+
+			curProfile := getProfile()
+			latMenu := systray.AddMenuItem("Latency Mode", "Set end-to-end streaming latency preset")
+			for _, p := range audio.LatencyProfiles() {
+				item := latMenu.AddSubMenuItemCheckbox(p.Label, "", curProfile.Mode == p.Mode)
+				pp := p
+				onClick(menuCtx, item, func() {
+					profileMu.Lock()
+					activeProfile = pp
+					profileMu.Unlock()
+					if err := (config.ServerConfig{LatencyMode: pp.Name}).Save(); err != nil {
+						log.Printf("Warning: failed to save server config: %v", err)
+					}
+					recorder.SetLatencyProfile(pp)
+					udpServer.SetLatencyMode(uint8(pp.Mode))
+					safeRebuild(&rebuildMu, rebuild)
+				})
+			}
 
 			restartItem := systray.AddMenuItem("Restart", "Restart audio capturing (re-detect device)")
 			systray.AddSeparator()

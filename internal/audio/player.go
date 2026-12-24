@@ -192,15 +192,20 @@ func (p *Player) openAndStartDevice() (*malgo.Device, malgo.DeviceID, bool, erro
 		}
 
 		p.mu.Lock()
+		p.mu.Lock()
 		p.devID = info.ID
 		p.devName = info.Name()
+		cfg := p.config
 		p.mu.Unlock()
 		log.Printf("Playback device: %s", info.Name())
 
 		// Keep the hardware callback period crisp (5-10 ms) even when the user
 		// selects a larger jitter buffer target (e.g. 30-100 ms), so the extra
 		// latency goes into the jitter buffer rather than sluggish hardware periods.
-		periodMs := p.config.BufferMs
+		periodMs := cfg.PeriodMs
+		if periodMs <= 0 {
+			periodMs = cfg.BufferMs
+		}
 		if periodMs <= 0 {
 			periodMs = 10
 		}
@@ -210,9 +215,13 @@ func (p *Player) openAndStartDevice() (*malgo.Device, malgo.DeviceID, bool, erro
 
 		dc := malgo.DefaultDeviceConfig(malgo.Playback)
 		dc.Playback.Format = malgo.FormatS16
-		dc.Playback.Channels = uint32(p.config.Channels)
-		dc.SampleRate = uint32(p.config.SampleRate)
+		dc.Playback.Channels = uint32(cfg.Channels)
+		dc.SampleRate = uint32(cfg.SampleRate)
 		dc.PeriodSizeInMilliseconds = uint32(periodMs)
+		if cfg.Periods > 0 {
+			dc.Periods = uint32(cfg.Periods)
+		}
+		dc.PerformanceProfile = malgo.LowLatency
 		dc.Alsa.NoMMap = 1
 		// Disable miniaudio's internal WASAPI IMMNotificationClient auto-reroute:
 		// it can AB-BA deadlock with Device.Uninit() during USB dock unplug/replug.
@@ -221,13 +230,18 @@ func (p *Player) openAndStartDevice() (*malgo.Device, malgo.DeviceID, bool, erro
 
 		// Pin to a specific device only when one was explicitly requested and present;
 		// otherwise open the default device (which the monitor then follows).
-		if p.config.Device != "" && m {
+		if cfg.Device != "" && m {
 			dc.Playback.DeviceID = info.ID.Pointer()
 		}
 
-		d, err := malgo.InitDevice(ctx, dc, malgo.DeviceCallbacks{
-			Data: p.onData,
-			Stop: p.onDeviceStopped,
+		var d *malgo.Device
+		err = withPulseLatency(cfg.PulseLatencyMs, func() error {
+			var initErr error
+			d, initErr = malgo.InitDevice(ctx, dc, malgo.DeviceCallbacks{
+				Data: p.onData,
+				Stop: p.onDeviceStopped,
+			})
+			return initErr
 		})
 		if err != nil {
 			return fmt.Errorf("could not init playback device: %w", err)
@@ -799,6 +813,76 @@ func (p *Player) TriggerDeviceReopen() {
 	if p != nil && p.monitor != nil {
 		p.monitor.markDirty()
 	}
+}
+
+// SetLatencyProfile updates the player's jitter buffer target, hardware period
+// count, and Linux PulseAudio/PipeWire latency hint, reopening the playback
+// device seamlessly in place when active so the UDP session stays connected.
+func (p *Player) SetLatencyProfile(prof LatencyProfile) error {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	changed := p.config.BufferMs != prof.ClientBufferMs ||
+		p.config.PeriodMs != prof.ClientPeriodMs ||
+		p.config.Periods != prof.ClientPeriods ||
+		p.config.PulseLatencyMs != prof.PulseLatencyMs
+	if !changed {
+		p.mu.Unlock()
+		return nil
+	}
+	wasStarted := p.started
+	old := p.device
+	if wasStarted {
+		p.device = nil
+	}
+	p.mu.Unlock()
+
+	if wasStarted {
+		// Stop the audio callback thread before mutating p.config / resetting
+		// the SPSC ring buffer so onData can never race on p.config.
+		p.stopDevice(old)
+	}
+
+	p.mu.Lock()
+	p.config.BufferMs = prof.ClientBufferMs
+	p.config.PeriodMs = prof.ClientPeriodMs
+	p.config.Periods = prof.ClientPeriods
+	p.config.PulseLatencyMs = prof.PulseLatencyMs
+	p.mu.Unlock()
+
+	log.Printf("Playback latency profile set to %s (buf=%dms period=%dms periods=%d pulse=%dms)",
+		prof.Name, prof.ClientBufferMs, prof.ClientPeriodMs, prof.ClientPeriods, prof.PulseLatencyMs)
+
+	if !wasStarted {
+		return nil
+	}
+
+	p.ring.Reset()
+	p.pb.reset()
+
+	dev, devID, matched, err := p.openAndStartDevice()
+	if err != nil {
+		log.Printf("Error reopening playback device for latency profile %s: %v", prof.Name, err)
+		if p.monitor != nil {
+			p.monitor.markDirty()
+		}
+		return err
+	}
+	if p.monitor != nil {
+		p.monitor.setCurrent(devID.String())
+		if !matched {
+			p.monitor.markDirty()
+		}
+	}
+	p.mu.Lock()
+	p.device = dev
+	p.mu.Unlock()
+	return nil
 }
 
 func (p *Player) Close() {

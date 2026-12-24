@@ -17,11 +17,14 @@ type RecorderStats struct {
 }
 
 type Config struct {
-	SampleRate    int
-	Channels      int
-	BitsPerSample int
-	BufferMs      int
-	Device        string
+	SampleRate     int
+	Channels       int
+	BitsPerSample  int
+	BufferMs       int
+	PeriodMs       int // optional hardware callback period override (0 = derive from BufferMs)
+	Periods        int // optional hardware period count (0 = miniaudio default)
+	PulseLatencyMs int // optional Linux PULSE_LATENCY_MSEC hint (0 = unset)
+	Device         string
 }
 
 type Recorder struct {
@@ -132,6 +135,32 @@ func (r *Recorder) Device() string {
 	return r.config.Device
 }
 
+// SetLatencyProfile updates capture buffering and PulseAudio/PipeWire latency
+// hints and restarts capture if currently recording.
+func (r *Recorder) SetLatencyProfile(p LatencyProfile) {
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+
+	r.mu.Lock()
+	changed := r.config.BufferMs != p.ServerBufferMs ||
+		r.config.Periods != p.ServerPeriods ||
+		r.config.PulseLatencyMs != p.PulseLatencyMs
+	r.config.BufferMs = p.ServerBufferMs
+	r.config.Periods = p.ServerPeriods
+	r.config.PulseLatencyMs = p.PulseLatencyMs
+	wasRecording := r.isRecording
+	r.mu.Unlock()
+
+	if changed {
+		log.Printf("Capture latency profile set to %s (buffer=%dms periods=%d pulse=%dms)",
+			p.Name, p.ServerBufferMs, p.ServerPeriods, p.PulseLatencyMs)
+	}
+	if changed && (wasRecording || r.broadcaster.HasSubscribers()) {
+		r.stopRecordingLocked()
+		r.startRecordingLocked()
+	}
+}
+
 func (r *Recorder) startRecording() {
 	r.opMu.Lock()
 	defer r.opMu.Unlock()
@@ -148,8 +177,9 @@ func (r *Recorder) startRecordingLocked() bool {
 		r.mu.Unlock()
 		return true
 	}
-	devFilter := r.config.Device
+	cfg := r.config
 	r.mu.Unlock()
+	devFilter := cfg.Device
 
 	var (
 		playID string
@@ -177,15 +207,24 @@ func (r *Recorder) startRecordingLocked() bool {
 
 		dc := malgo.DefaultDeviceConfig(malgo.Capture)
 		dc.Capture.Format = malgo.FormatS16
-		dc.Capture.Channels = uint32(r.config.Channels)
-		dc.SampleRate = uint32(r.config.SampleRate)
-		dc.PeriodSizeInMilliseconds = uint32(r.config.BufferMs)
+		dc.Capture.Channels = uint32(cfg.Channels)
+		dc.SampleRate = uint32(cfg.SampleRate)
+		dc.PeriodSizeInMilliseconds = uint32(cfg.BufferMs)
+		if cfg.Periods > 0 {
+			dc.Periods = uint32(cfg.Periods)
+		}
+		dc.PerformanceProfile = malgo.LowLatency
 		dc.Alsa.NoMMap = 1
 		dc.Capture.DeviceID = info.ID.Pointer()
 
-		s, err := malgo.InitDevice(ctx, dc, malgo.DeviceCallbacks{
-			Data: r.onData,
-			Stop: r.onDeviceStopped,
+		var s *malgo.Device
+		err = withPulseLatency(cfg.PulseLatencyMs, func() error {
+			var initErr error
+			s, initErr = malgo.InitDevice(ctx, dc, malgo.DeviceCallbacks{
+				Data: r.onData,
+				Stop: r.onDeviceStopped,
+			})
+			return initErr
 		})
 		if err != nil {
 			log.Printf("Error creating loopback capture: %v", err)

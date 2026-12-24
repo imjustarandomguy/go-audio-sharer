@@ -28,6 +28,7 @@ type Features struct {
 	MicEnabled    bool
 	MicDevice     string
 	BTAutoProfile bool
+	LatencyLocked bool // true when latency was explicitly pinned via CLI flags
 }
 
 // App manages the client streaming session, reconnect logic, and state.
@@ -318,12 +319,17 @@ func (a *App) connectAndStream(ctx context.Context, onConnected func()) error {
 	}
 	defer sess.Close()
 
+	clientCfg := a.Config()
+	prof := audio.ModeForLatencyMs(clientCfg.LatencyMs)
 	cfg := audio.Config{
-		SampleRate:    fmtInfo.SampleRate,
-		Channels:      fmtInfo.Channels,
-		BitsPerSample: fmtInfo.BitsPerSample,
-		BufferMs:      a.Config().LatencyMs,
-		Device:        a.Config().Device,
+		SampleRate:     fmtInfo.SampleRate,
+		Channels:       fmtInfo.Channels,
+		BitsPerSample:  fmtInfo.BitsPerSample,
+		BufferMs:       clientCfg.LatencyMs,
+		PeriodMs:       prof.ClientPeriodMs,
+		Periods:        prof.ClientPeriods,
+		PulseLatencyMs: prof.PulseLatencyMs,
+		Device:         clientCfg.Device,
 	}
 
 	p, err := audio.NewPlayer(cfg)
@@ -386,6 +392,60 @@ func (a *App) connectAndStream(ctx context.Context, onConnected func()) error {
 
 	sleepInhib := power.Acquire("Audio Sharer", "Streaming remote audio")
 	defer sleepInhib.Release()
+
+	// Apply server-advertised latency mode changes live unless the client was
+	// explicitly pinned via CLI flags (-latency / -latency-mode).
+	latModeCh := make(chan audio.LatencyMode, 1)
+	latDone := make(chan struct{})
+	latWorkerDone := make(chan struct{})
+	go func() {
+		defer close(latWorkerDone)
+		for {
+			select {
+			case <-latDone:
+				return
+			case <-ctx.Done():
+				return
+			case m := <-latModeCh:
+				if !audio.ValidLatencyMode(m) {
+					continue
+				}
+				prof := audio.ProfileForMode(m)
+				if err := p.SetLatencyProfile(prof); err != nil {
+					log.Printf("Failed to apply server latency mode %s: %v", prof.Name, err)
+					continue
+				}
+				a.mu.Lock()
+				a.cfg.LatencyMs = prof.ClientBufferMs
+				a.mu.Unlock()
+				a.updateStatus(a.Status())
+			}
+		}
+	}()
+	defer func() {
+		close(latDone)
+		<-latWorkerDone
+	}()
+	if !feat.LatencyLocked {
+		sess.SetLatencyModeHandler(func(mode uint8) {
+			m := audio.LatencyMode(mode)
+			if !audio.ValidLatencyMode(m) {
+				return
+			}
+			select {
+			case latModeCh <- m:
+			default:
+				select {
+				case <-latModeCh:
+				default:
+				}
+				select {
+				case latModeCh <- m:
+				default:
+				}
+			}
+		})
+	}
 
 	a.updateStatus("Connected")
 	if onConnected != nil {
@@ -459,6 +519,25 @@ func (a *App) SetLatency(ms int) {
 	a.saveConfig()
 	if changed && wasRunning {
 		a.Restart()
+	}
+}
+
+// LatencyMode returns the named LatencyMode matching the current latency setting.
+func (a *App) LatencyMode() audio.LatencyMode {
+	return audio.ModeForLatencyMs(a.Latency()).Mode
+}
+
+// SetLatencyMode applies a named latency profile, persisting its target latency
+// and updating the active player live without dropping the UDP session.
+func (a *App) SetLatencyMode(mode audio.LatencyMode) {
+	prof := audio.ProfileForMode(mode)
+	a.mu.Lock()
+	a.cfg.LatencyMs = prof.ClientBufferMs
+	player := a.currentPlayer
+	a.mu.Unlock()
+	a.saveConfig()
+	if player != nil {
+		_ = player.SetLatencyProfile(prof)
 	}
 }
 

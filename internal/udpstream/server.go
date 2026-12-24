@@ -55,6 +55,7 @@ type Server struct {
 
 	micCtrlActive atomic.Bool
 	micWanted     atomic.Bool
+	latencyMode   atomic.Uint32
 	mediaKeyCh    chan uint8
 
 	subMu sync.Mutex
@@ -143,6 +144,32 @@ func (s *Server) SetMicWanted(wanted bool) {
 
 	var ctrl [MicCtrlSize]byte
 	EncodeMicCtrl(ctrl[:], s.epoch, wanted)
+	for _, addr := range targets {
+		_, _ = s.conn.WriteToUDP(ctrl[:], addr)
+	}
+}
+
+// SetLatencyMode updates the server's active latency preset and immediately
+// broadcasts it to all currently connected UDP peers.
+func (s *Server) SetLatencyMode(mode uint8) {
+	s.latencyMode.Store(uint32(mode))
+	if mode == 0 {
+		return
+	}
+
+	s.mu.RLock()
+	if s.closed || len(s.peers) == 0 {
+		s.mu.RUnlock()
+		return
+	}
+	targets := make([]*net.UDPAddr, 0, len(s.peers))
+	for _, peer := range s.peers {
+		targets = append(targets, peer.addr)
+	}
+	s.mu.RUnlock()
+
+	var ctrl [LatencyModeSize]byte
+	EncodeLatencyMode(ctrl[:], s.epoch, mode)
 	for _, addr := range targets {
 		_, _ = s.conn.WriteToUDP(ctrl[:], addr)
 	}
@@ -314,6 +341,14 @@ func (s *Server) handleHello(raddr *net.UDPAddr, clientID uint64, ackBuf *[DataH
 		var micCtrl [MicCtrlSize]byte
 		EncodeMicCtrl(micCtrl[:], s.epoch, s.micWanted.Load())
 		_, _ = s.conn.WriteToUDP(micCtrl[:], raddr)
+	}
+
+	// Piggyback current latency mode so newly connected peers and peers that
+	// missed a live transition converge on the next keepalive.
+	if lm := uint8(s.latencyMode.Load()); lm != 0 {
+		var latCtrl [LatencyModeSize]byte
+		EncodeLatencyMode(latCtrl[:], s.epoch, lm)
+		_, _ = s.conn.WriteToUDP(latCtrl[:], raddr)
 	}
 }
 

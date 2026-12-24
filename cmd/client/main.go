@@ -79,7 +79,8 @@ func main() {
 
 	server := flag.String("server", "", "Server address override (host:port); overrides the config file for this run")
 	device := flag.String("device", "", "Audio output device override (substring match)")
-	latency := flag.Int("latency", 0, "Playback latency override in ms (0 = use config)")
+	latency := flag.Int("latency", 0, "Playback latency override in ms (0 = use config / server preset)")
+	latencyMode := flag.String("latency-mode", "", "Playback latency preset override: turbo, low, normal, or smooth")
 	autoConnect := flag.Bool("autoconnect", true, "Connect automatically on launch")
 	noTray := flag.Bool("no-tray", false, "Run headless without a tray icon; print status to the terminal")
 	mediaKeys := flag.Bool("media-keys", false, "Expose MPRIS2 player to forward local/Bluetooth AVRCP media keys to the server (Linux)")
@@ -98,6 +99,15 @@ func main() {
 	if *device != "" {
 		cfg.Device = *device
 	}
+	latencyLocked := false
+	if *latencyMode != "" {
+		if p, ok := audio.ParseLatencyMode(*latencyMode); ok {
+			cfg.LatencyMs = p.ClientBufferMs
+			latencyLocked = true
+		} else {
+			log.Fatalf("invalid -latency-mode %q (expected: turbo, low, normal, smooth)", *latencyMode)
+		}
+	}
 	if *latency != 0 {
 		l := *latency
 		if l < 5 {
@@ -106,6 +116,7 @@ func main() {
 			l = 500
 		}
 		cfg.LatencyMs = l
+		latencyLocked = true
 	}
 	cfg.AutoConnect = *autoConnect && cfg.AutoConnect
 
@@ -119,6 +130,7 @@ func main() {
 		MicEnabled:    *micEnabled,
 		MicDevice:     *micDevice,
 		BTAutoProfile: *btAutoProfile,
+		LatencyLocked: latencyLocked,
 	})
 
 	if *noTray {
@@ -224,18 +236,13 @@ func main() {
 				})
 			}
 
-			latencyMenu := systray.AddMenuItem("Latency", "Set target playback latency")
-			for _, p := range []struct {
-				label string
-				ms    int
-			}{
-				{"5 ms", 5}, {"10 ms", 10}, {"15 ms", 15}, {"20 ms", 20},
-				{"30 ms", 30}, {"50 ms", 50}, {"100 ms", 100},
-			} {
-				preset := latencyMenu.AddSubMenuItemCheckbox(p.label, "", cfg.LatencyMs == p.ms)
+			latencyMenu := systray.AddMenuItem("Latency Mode", "Set target playback latency preset")
+			curMode := app.LatencyMode()
+			for _, p := range audio.LatencyProfiles() {
+				preset := latencyMenu.AddSubMenuItemCheckbox(p.Label, "", curMode == p.Mode)
 				pp := p
 				onClick(menuCtx, preset, func() {
-					app.SetLatency(pp.ms)
+					app.SetLatencyMode(pp.Mode)
 					safeRebuild()
 				})
 			}

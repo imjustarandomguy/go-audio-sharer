@@ -905,3 +905,84 @@ func TestBidirectionalMicControlAndAudioFlow(t *testing.T) {
 	cancel()
 	<-runDone
 }
+
+func TestLatencyModePacketRoundTripAndBroadcast(t *testing.T) {
+	var pkt [LatencyModeSize]byte
+	if n := EncodeLatencyMode(pkt[:], 0x1234, 1); n != LatencyModeSize {
+		t.Fatalf("EncodeLatencyMode len = %d, want %d", n, LatencyModeSize)
+	}
+	epoch, mode, ok := DecodeLatencyMode(pkt[:])
+	if !ok || epoch != 0x1234 || mode != 1 {
+		t.Fatalf("DecodeLatencyMode = (%x, %d, %v), want (1234, 1, true)", epoch, mode, ok)
+	}
+	pkt[12] = 0
+	if _, _, ok := DecodeLatencyMode(pkt[:]); ok {
+		t.Fatal("expected mode 0 to be rejected")
+	}
+
+	srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	src := newMockAudioSource()
+	srv := mustNewServer(t, srvConn, src, Format{SampleRate: 48000, Channels: 2, BitsPerSample: 16}, nil)
+	srv.SetLatencyMode(1) // Turbo before client connects -> must piggyback on HELLO
+
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = srv.Serve()
+	}()
+	defer func() {
+		srv.Close()
+		<-srvDone
+	}()
+
+	cliConn, err := net.DialUDP("udp4", nil, srvConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer cliConn.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	sess, _, err := Handshake(ctx, cliConn, time.Second)
+	if err != nil {
+		t.Fatalf("Handshake: %v", err)
+	}
+
+	modes := make(chan uint8, 4)
+	sess.SetLatencyModeHandler(func(m uint8) {
+		modes <- m
+	})
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- sess.Run(ctx, func(pcm []byte) error { return nil })
+	}()
+
+	// Client must receive initial Turbo (1) piggybacked on HELLO.
+	select {
+	case m := <-modes:
+		if m != 1 {
+			t.Fatalf("initial latency mode = %d, want 1", m)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for initial TypeLatencyMode(1)")
+	}
+
+	// Live update from server -> client must receive Normal (3).
+	srv.SetLatencyMode(3)
+	select {
+	case m := <-modes:
+		if m != 3 {
+			t.Fatalf("updated latency mode = %d, want 3", m)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for live TypeLatencyMode(3)")
+	}
+
+	cancel()
+	<-runDone
+}

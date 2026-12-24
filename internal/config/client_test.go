@@ -88,3 +88,30 @@ func TestLoadMissingFileReturnsDefaults(t *testing.T) {
 		t.Errorf("expected defaults, got %+v", got)
 	}
 }
+
+func TestServerConfigSaveLoadRoundTrip(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test relies on XDG_CONFIG_HOME used on Unix")
+	}
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", dir)
+
+	got, err := LoadServer()
+	if err != nil {
+		t.Fatalf("LoadServer missing: %v", err)
+	}
+	if got.LatencyMode != "low" {
+		t.Fatalf("default ServerConfig.LatencyMode = %q, want low", got.LatencyMode)
+	}
+
+	if err := (ServerConfig{LatencyMode: "turbo"}).Save(); err != nil {
+		t.Fatalf("ServerConfig.Save: %v", err)
+	}
+	got, err = LoadServer()
+	if err != nil {
+		t.Fatalf("LoadServer saved: %v", err)
+	}
+	if got.LatencyMode != "turbo" {
+		t.Fatalf("reloaded ServerConfig.LatencyMode = %q, want turbo", got.LatencyMode)
+	}
+}

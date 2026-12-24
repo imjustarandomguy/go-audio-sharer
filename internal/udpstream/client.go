@@ -40,9 +40,10 @@ type Session struct {
 	readTimeout       time.Duration
 
 	// Optional first audio packet if TypeAudio arrived during Handshake.
-	initialSeq     uint32
-	initialPayload []byte
-	initialMicCtrl *bool
+	initialSeq         uint32
+	initialPayload     []byte
+	initialMicCtrl     *bool
+	initialLatencyMode uint8
 
 	packetsLost atomic.Uint64
 	outOfOrder  atomic.Uint64
@@ -51,9 +52,10 @@ type Session struct {
 	micSeq   atomic.Uint32
 	closed   atomic.Bool
 
-	ctrlMu    sync.Mutex
-	byeSent   bool
-	onMicCtrl func(enabled bool)
+	ctrlMu        sync.Mutex
+	byeSent       bool
+	onMicCtrl     func(enabled bool)
+	onLatencyMode func(mode uint8)
 }
 
 func randomClientID() uint64 {
@@ -79,6 +81,7 @@ func Handshake(ctx context.Context, conn *net.UDPConn, timeout time.Duration) (*
 	deadline := time.Now().Add(timeout)
 	buf := make([]byte, 2048)
 	var initialMicCtrl *bool
+	var initialLatencyMode uint8
 
 	// Unblock Read immediately if ctx is cancelled during handshake, and always
 	// join this goroutine before Handshake returns so it cannot touch conn later.
@@ -144,6 +147,10 @@ func Handshake(ctx context.Context, conn *net.UDPConn, timeout time.Duration) (*
 				initialMicCtrl = &v
 				continue
 			}
+			if _, mode, ok := DecodeLatencyMode(buf[:n]); ok {
+				initialLatencyMode = mode
+				continue
+			}
 
 			pktType, seq, epoch, f, payload, ok := DecodeDataPacket(buf[:n])
 			if !ok {
@@ -154,15 +161,16 @@ func Handshake(ctx context.Context, conn *net.UDPConn, timeout time.Duration) (*
 			_ = conn.SetReadDeadline(time.Time{})
 
 			sess := &Session{
-				conn:              conn,
-				clientID:          clientID,
-				format:            f,
-				epoch:             epoch,
-				handshakeTime:     time.Now(),
-				keepaliveInterval: defaultKeepaliveInterval,
-				readTimeout:       defaultReadTimeout,
-				initialMicCtrl:    initialMicCtrl,
-				micEpoch:          randomEpoch(),
+				conn:               conn,
+				clientID:           clientID,
+				format:             f,
+				epoch:              epoch,
+				handshakeTime:      time.Now(),
+				keepaliveInterval:  defaultKeepaliveInterval,
+				readTimeout:        defaultReadTimeout,
+				initialMicCtrl:     initialMicCtrl,
+				initialLatencyMode: initialLatencyMode,
+				micEpoch:           randomEpoch(),
 			}
 			if pktType == TypeAudio && len(payload) > 0 {
 				sess.initialSeq = seq
@@ -189,6 +197,14 @@ func (s *Session) sendHello() {
 func (s *Session) SetMicCtrlHandler(fn func(enabled bool)) {
 	s.ctrlMu.Lock()
 	s.onMicCtrl = fn
+	s.ctrlMu.Unlock()
+}
+
+// SetLatencyModeHandler registers a callback invoked whenever the server's
+// active latency mode changes. The callback must be non-blocking.
+func (s *Session) SetLatencyModeHandler(fn func(mode uint8)) {
+	s.ctrlMu.Lock()
+	s.onLatencyMode = fn
 	s.ctrlMu.Unlock()
 }
 
@@ -270,12 +286,13 @@ func (s *Session) TakeStats() ClientStats {
 // The receive loop performs zero heap allocations per packet.
 func (s *Session) Run(ctx context.Context, onAudio func(pcm []byte) error) error {
 	var (
-		hasSeq         bool
-		lastSeq        uint32
-		staleRun       int
-		lastStaleSeq   uint32
-		hasMicState    bool
-		lastMicEnabled bool
+		hasSeq          bool
+		lastSeq         uint32
+		staleRun        int
+		lastStaleSeq    uint32
+		hasMicState     bool
+		lastMicEnabled  bool
+		lastLatencyMode uint8
 	)
 	deliverMicCtrl := func(enabled bool) {
 		if hasMicState && enabled == lastMicEnabled {
@@ -290,10 +307,27 @@ func (s *Session) Run(ctx context.Context, onAudio func(pcm []byte) error) error
 			fn(enabled)
 		}
 	}
+	deliverLatencyMode := func(mode uint8) {
+		if mode == 0 || mode == lastLatencyMode {
+			return
+		}
+		lastLatencyMode = mode
+		s.ctrlMu.Lock()
+		fn := s.onLatencyMode
+		s.ctrlMu.Unlock()
+		if fn != nil {
+			fn(mode)
+		}
+	}
 	if s.initialMicCtrl != nil {
 		v := *s.initialMicCtrl
 		s.initialMicCtrl = nil
 		deliverMicCtrl(v)
+	}
+	if s.initialLatencyMode != 0 {
+		m := s.initialLatencyMode
+		s.initialLatencyMode = 0
+		deliverLatencyMode(m)
 	}
 	if len(s.initialPayload) > 0 {
 		hasSeq = true
@@ -376,6 +410,10 @@ func (s *Session) Run(ctx context.Context, onAudio func(pcm []byte) error) error
 
 		if _, enabled, ok := DecodeMicCtrl(buf[:n]); ok {
 			deliverMicCtrl(enabled)
+			continue
+		}
+		if _, mode, ok := DecodeLatencyMode(buf[:n]); ok {
+			deliverLatencyMode(mode)
 			continue
 		}
 

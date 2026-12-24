@@ -9,23 +9,25 @@ const (
 	Magic1          byte  = 'S'
 	ProtocolVersion uint8 = 1
 
-	TypeHello    uint8 = 1 // Client -> Server: subscribe / keepalive (12 bytes)
-	TypeBye      uint8 = 2 // Client -> Server: clean disconnect (12 bytes)
-	TypeAudio    uint8 = 3 // Server -> Client: 16-byte header + raw PCM
-	TypeAck      uint8 = 4 // Server -> Client: 16-byte format ack (no payload)
-	TypeMediaKey uint8 = 5 // Client -> Server: 13-byte AVRCP/MPRIS media key event
-	TypeMicCtrl  uint8 = 6 // Server -> Client: 13-byte reverse mic enable/disable control
-	TypeMicAudio uint8 = 7 // Client -> Server: 16-byte header + raw reverse mic PCM
+	TypeHello       uint8 = 1 // Client -> Server: subscribe / keepalive (12 bytes)
+	TypeBye         uint8 = 2 // Client -> Server: clean disconnect (12 bytes)
+	TypeAudio       uint8 = 3 // Server -> Client: 16-byte header + raw PCM
+	TypeAck         uint8 = 4 // Server -> Client: 16-byte format ack (no payload)
+	TypeMediaKey    uint8 = 5 // Client -> Server: 13-byte AVRCP/MPRIS media key event
+	TypeMicCtrl     uint8 = 6 // Server -> Client: 13-byte reverse mic enable/disable control
+	TypeMicAudio    uint8 = 7 // Client -> Server: 16-byte header + raw reverse mic PCM
+	TypeLatencyMode uint8 = 8 // Server -> Client: 13-byte named latency profile control
 
 	MediaKeyPlayPause uint8 = 1
 	MediaKeyNext      uint8 = 2
 	MediaKeyPrevious  uint8 = 3
 	MediaKeyStop      uint8 = 4
 
-	ControlSize    = 12
-	MediaKeySize   = 13
-	MicCtrlSize    = 13
-	DataHeaderSize = 16
+	ControlSize     = 12
+	MediaKeySize    = 13
+	MicCtrlSize     = 13
+	LatencyModeSize = 13
+	DataHeaderSize  = 16
 
 	// MaxPayloadBytes keeps every UDP datagram (DataHeaderSize + payload <= 1216)
 	// comfortably below the 1500-byte Ethernet / IPv6 / PPPoE / VPN MTU so no
@@ -187,6 +189,30 @@ func DecodeMicCtrl(b []byte) (epoch uint16, enabled bool, ok bool) {
 		return 0, false, false
 	}
 	return binary.LittleEndian.Uint16(b[4:6]), b[12] == 1, true
+}
+
+// EncodeLatencyMode writes a 13-byte TypeLatencyMode packet into dst and
+// returns LatencyModeSize.
+func EncodeLatencyMode(dst []byte, epoch uint16, mode uint8) int {
+	dst[0] = Magic0
+	dst[1] = Magic1
+	dst[2] = ProtocolVersion
+	dst[3] = TypeLatencyMode
+	binary.LittleEndian.PutUint16(dst[4:6], epoch)
+	clear(dst[6:12])
+	dst[12] = mode
+	return LatencyModeSize
+}
+
+// DecodeLatencyMode parses a 13-byte TypeLatencyMode packet.
+func DecodeLatencyMode(b []byte) (epoch uint16, mode uint8, ok bool) {
+	if len(b) < LatencyModeSize || b[0] != Magic0 || b[1] != Magic1 || b[2] != ProtocolVersion || b[3] != TypeLatencyMode {
+		return 0, 0, false
+	}
+	if b[12] == 0 {
+		return 0, 0, false
+	}
+	return binary.LittleEndian.Uint16(b[4:6]), b[12], true
 }
 
 // DecodeDataPacket parses a server AUDIO or ACK datagram without allocating.
