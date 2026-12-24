@@ -192,7 +192,6 @@ func (p *Player) openAndStartDevice() (*malgo.Device, malgo.DeviceID, bool, erro
 		}
 
 		p.mu.Lock()
-		p.mu.Lock()
 		p.devID = info.ID
 		p.devName = info.Name()
 		cfg := p.config
