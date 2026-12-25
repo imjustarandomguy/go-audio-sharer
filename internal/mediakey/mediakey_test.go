@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
 
 	"go-audio-sharer/internal/udpstream"
@@ -193,5 +194,36 @@ func TestCrossSourceDedup(t *testing.T) {
 	want := []uint8{udpstream.MediaKeyPlayPause, udpstream.MediaKeyPlayPause}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("emitted keys = %v, want %v", got, want)
+	}
+}
+
+func TestReceiverSetActiveConcurrentCloseDoesNotLeakGrabber(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		r := &Receiver{
+			grabber: newAVRCPGrabber(nil),
+		}
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			r.SetDeviceHint("NoSuchHeadsetXYZ")
+			r.SetActive(true)
+		}()
+		go func() {
+			defer wg.Done()
+			r.SetDeviceHint("OtherHeadsetXYZ")
+		}()
+		go func() {
+			defer wg.Done()
+			r.Close()
+		}()
+		wg.Wait()
+
+		r.grabber.mu.Lock()
+		active := r.grabber.active
+		r.grabber.mu.Unlock()
+		if active {
+			t.Fatalf("iteration %d: avrcpGrabber remained active after Receiver.Close()", i)
+		}
 	}
 }

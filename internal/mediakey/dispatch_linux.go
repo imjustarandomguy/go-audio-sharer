@@ -163,25 +163,28 @@ func (d *Dispatcher) Dispatch(key uint8) error {
 	for _, name := range players {
 		obj := conn.Object(name, mprisObjectPath)
 
-		canControl := true
 		pCtx, pCancel := context.WithTimeout(context.Background(), dbusProbeTimeout)
-		var vCtrl dbus.Variant
-		if err := obj.CallWithContext(pCtx, "org.freedesktop.DBus.Properties.Get", 0, mprisPlayerIface, "CanControl").Store(&vCtrl); err == nil {
+		var allProps map[string]dbus.Variant
+		err := obj.CallWithContext(pCtx, "org.freedesktop.DBus.Properties.GetAll", 0, mprisPlayerIface).Store(&allProps)
+		pCancel()
+		if err != nil {
+			// Skip dead or unresponsive players rather than assuming they are controllable.
+			continue
+		}
+
+		canControl := true
+		if vCtrl, ok := allProps["CanControl"]; ok {
 			if b, ok := vCtrl.Value().(bool); ok {
 				canControl = b
 			}
 		}
-		pCancel()
 
 		var status string
-		sCtx, sCancel := context.WithTimeout(context.Background(), dbusProbeTimeout)
-		var vStat dbus.Variant
-		if err := obj.CallWithContext(sCtx, "org.freedesktop.DBus.Properties.Get", 0, mprisPlayerIface, "PlaybackStatus").Store(&vStat); err == nil {
+		if vStat, ok := allProps["PlaybackStatus"]; ok {
 			if s, ok := vStat.Value().(string); ok {
 				status = s
 			}
 		}
-		sCancel()
 
 		candidates = append(candidates, playerCandidate{
 			name:       name,

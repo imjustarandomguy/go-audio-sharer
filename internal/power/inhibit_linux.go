@@ -3,10 +3,12 @@
 package power
 
 import (
+	"context"
 	"log"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -15,6 +17,8 @@ const (
 	// GSM_INHIBITOR_FLAG_SUSPEND (4): block automatic/manual suspend while
 	// still allowing the display to blank/power off normally.
 	gnomeInhibitSuspend uint32 = 4
+
+	dbusInhibitTimeout = 1 * time.Second
 )
 
 // SleepInhibitor prevents the host OS from auto-suspending while active audio
@@ -29,7 +33,8 @@ type SleepInhibitor struct {
 	fdoCookie   uint32
 	hasFDO      bool
 
-	logindFD int
+	hasLogindFD bool
+	logindFD    int
 }
 
 // Acquire requests a suspend inhibitor via the active desktop session manager
@@ -45,14 +50,20 @@ func Acquire(appName, reason string) *SleepInhibitor {
 	if conn, err := dbus.ConnectSessionBus(); err == nil {
 		var cookie uint32
 		gnomeObj := conn.Object("org.gnome.SessionManager", "/org/gnome/SessionManager")
-		if err := gnomeObj.Call("org.gnome.SessionManager.Inhibit", 0, appName, uint32(0), reason, gnomeInhibitSuspend).Store(&cookie); err == nil {
+		gCtx, gCancel := context.WithTimeout(context.Background(), dbusInhibitTimeout)
+		err := gnomeObj.CallWithContext(gCtx, "org.gnome.SessionManager.Inhibit", 0, appName, uint32(0), reason, gnomeInhibitSuspend).Store(&cookie)
+		gCancel()
+		if err == nil {
 			inh.sessionConn = conn
 			inh.gnomeCookie = cookie
 			inh.hasGnome = true
 			backends = append(backends, "GNOME SessionManager")
 		} else {
 			fdoObj := conn.Object("org.freedesktop.PowerManagement.Inhibit", "/org/freedesktop/PowerManagement/Inhibit")
-			if err := fdoObj.Call("org.freedesktop.PowerManagement.Inhibit.Inhibit", 0, appName, reason).Store(&cookie); err == nil {
+			fCtx, fCancel := context.WithTimeout(context.Background(), dbusInhibitTimeout)
+			err = fdoObj.CallWithContext(fCtx, "org.freedesktop.PowerManagement.Inhibit.Inhibit", 0, appName, reason).Store(&cookie)
+			fCancel()
+			if err == nil {
 				inh.sessionConn = conn
 				inh.fdoCookie = cookie
 				inh.hasFDO = true
@@ -68,8 +79,12 @@ func Acquire(appName, reason string) *SleepInhibitor {
 	if sysConn, err := dbus.ConnectSystemBus(); err == nil {
 		var fd dbus.UnixFD
 		loginObj := sysConn.Object("org.freedesktop.login1", "/org/freedesktop/login1")
-		if err := loginObj.Call("org.freedesktop.login1.Manager.Inhibit", 0, "sleep", appName, reason, "block").Store(&fd); err == nil {
+		lCtx, lCancel := context.WithTimeout(context.Background(), dbusInhibitTimeout)
+		err := loginObj.CallWithContext(lCtx, "org.freedesktop.login1.Manager.Inhibit", 0, "sleep", appName, reason, "block").Store(&fd)
+		lCancel()
+		if err == nil {
 			inh.logindFD = int(fd)
+			inh.hasLogindFD = true
 			backends = append(backends, "systemd-logind")
 		}
 		_ = sysConn.Close()
@@ -84,7 +99,7 @@ func Acquire(appName, reason string) *SleepInhibitor {
 }
 
 // Release drops any held suspend inhibitors. Safe to call multiple times or on
-// a nil receiver.
+// a nil or zero-value receiver.
 func (s *SleepInhibitor) Release() {
 	if s == nil {
 		return
@@ -94,23 +109,28 @@ func (s *SleepInhibitor) Release() {
 		if s.sessionConn != nil {
 			if s.hasGnome {
 				obj := s.sessionConn.Object("org.gnome.SessionManager", "/org/gnome/SessionManager")
-				_ = obj.Call("org.gnome.SessionManager.Uninhibit", 0, s.gnomeCookie).Err
+				ctx, cancel := context.WithTimeout(context.Background(), dbusInhibitTimeout)
+				_ = obj.CallWithContext(ctx, "org.gnome.SessionManager.Uninhibit", 0, s.gnomeCookie).Err
+				cancel()
 				released = true
 			}
 			if s.hasFDO {
 				obj := s.sessionConn.Object("org.freedesktop.PowerManagement.Inhibit", "/org/freedesktop/PowerManagement/Inhibit")
-				_ = obj.Call("org.freedesktop.PowerManagement.Inhibit.UnInhibit", 0, s.fdoCookie).Err
+				ctx, cancel := context.WithTimeout(context.Background(), dbusInhibitTimeout)
+				_ = obj.CallWithContext(ctx, "org.freedesktop.PowerManagement.Inhibit.UnInhibit", 0, s.fdoCookie).Err
+				cancel()
 				released = true
 			}
 			_ = s.sessionConn.Close()
 			s.sessionConn = nil
 		}
-		if s.logindFD >= 0 {
+		if s.hasLogindFD && s.logindFD >= 0 {
 			f := os.NewFile(uintptr(s.logindFD), "logind-inhibit")
 			if f != nil {
 				_ = f.Close()
 			}
 			s.logindFD = -1
+			s.hasLogindFD = false
 			released = true
 		}
 		if released {

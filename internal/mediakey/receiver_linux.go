@@ -34,6 +34,7 @@ type Receiver struct {
 	props   *prop.Properties
 	grabber *avrcpGrabber
 
+	opMu       sync.Mutex
 	mu         sync.Mutex
 	onKey      func(key uint8)
 	deviceHint string
@@ -228,14 +229,29 @@ func (r *Receiver) SetHandler(onKey func(key uint8)) {
 }
 
 // SetDeviceHint records the active playback device name so the AVRCP evdev
-// grabber matches only the corresponding Bluetooth headset/earbuds.
+// grabber matches only the corresponding Bluetooth headset/earbuds. If already
+// active and the hint changed, the grabber is restarted against the new hint.
 func (r *Receiver) SetDeviceHint(name string) {
 	if r == nil {
 		return
 	}
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+
 	r.mu.Lock()
+	if r.closed || r.deviceHint == name {
+		r.mu.Unlock()
+		return
+	}
 	r.deviceHint = name
+	active := r.active
+	grabber := r.grabber
 	r.mu.Unlock()
+
+	if active && grabber != nil {
+		grabber.Stop()
+		grabber.Start(name)
+	}
 }
 
 // SetActive toggles the advertised MPRIS2 PlaybackStatus between "Playing"
@@ -245,6 +261,9 @@ func (r *Receiver) SetActive(active bool) {
 	if r == nil {
 		return
 	}
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+
 	r.mu.Lock()
 	if r.closed || r.active == active {
 		r.mu.Unlock()
@@ -280,8 +299,12 @@ func (r *Receiver) Close() {
 		return
 	}
 	r.once.Do(func() {
+		r.opMu.Lock()
+		defer r.opMu.Unlock()
+
 		r.mu.Lock()
 		r.closed = true
+		r.active = false
 		r.onKey = nil
 		props := r.props
 		grabber := r.grabber
