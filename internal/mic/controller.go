@@ -14,6 +14,7 @@ const (
 	defaultBTProfileSettleWait = 600 * time.Millisecond
 	defaultCaptureRetryWait    = 300 * time.Millisecond
 	defaultCaptureRetries      = 6
+	defaultFailedRetryWait     = 2 * time.Second
 )
 
 type profileSwitcher interface {
@@ -46,11 +47,12 @@ type Controller struct {
 	sendAudio        func(f udpstream.Format, pcm []byte) error
 	onProfileChanged func()
 
-	switcher       profileSwitcher
-	newCapture     func(cfg audio.Config, onData func(pcm []byte)) (micCapturer, error)
-	settleWait     time.Duration
-	retryWait      time.Duration
-	captureRetries int
+	switcher        profileSwitcher
+	newCapture      func(cfg audio.Config, onData func(pcm []byte)) (micCapturer, error)
+	settleWait      time.Duration
+	retryWait       time.Duration
+	failedRetryWait time.Duration
+	captureRetries  int
 
 	mu       sync.Mutex
 	wanted   bool
@@ -89,9 +91,10 @@ func NewController(
 		newCapture: func(acfg audio.Config, onData func(pcm []byte)) (micCapturer, error) {
 			return audio.NewMicCapture(acfg, onData)
 		},
-		settleWait:     defaultBTProfileSettleWait,
-		retryWait:      defaultCaptureRetryWait,
-		captureRetries: defaultCaptureRetries,
+		settleWait:      defaultBTProfileSettleWait,
+		retryWait:       defaultCaptureRetryWait,
+		failedRetryWait: defaultFailedRetryWait,
+		captureRetries:  defaultCaptureRetries,
 		notifyCh:       make(chan struct{}, 1),
 		ctx:            ctx,
 		cancel:         cancel,
@@ -170,6 +173,7 @@ func (c *Controller) run() {
 
 	for {
 		want := c.isWanted()
+		startFailed := false
 		if want && activeCapture == nil {
 			var micHint string
 			if c.cfg.BTAutoProfile && c.switcher != nil {
@@ -219,6 +223,7 @@ func (c *Controller) run() {
 				log.Printf("Reverse mic capture failed: %v", err)
 				// Restore BT profile if we switched it and capture couldn't start.
 				stopMic()
+				startFailed = true
 			} else {
 				activeCapture = capDev
 				log.Printf("Started reverse microphone streaming (%d Hz, %d ch)", micFmt.SampleRate, micFmt.Channels)
@@ -229,12 +234,25 @@ func (c *Controller) run() {
 
 		// Re-check before sleeping in case wanted flipped while reconciling.
 		if c.isWanted() != (activeCapture != nil) && c.ctx.Err() == nil {
-			// If start failed while still wanted, wait for next notification rather than spinning.
-			if c.isWanted() && activeCapture == nil {
-				// fall through to wait
-			} else {
+			if c.isWanted() && activeCapture == nil && startFailed {
+				// Retry periodically while still wanted (e.g., slow BT HFP activation)
+				// rather than staying permanently idle.
+				wait := c.failedRetryWait
+				if wait <= 0 {
+					wait = defaultFailedRetryWait
+				}
+				timer := time.NewTimer(wait)
+				select {
+				case <-c.ctx.Done():
+					timer.Stop()
+					return
+				case <-c.notifyCh:
+					timer.Stop()
+				case <-timer.C:
+				}
 				continue
 			}
+			continue
 		}
 
 		select {

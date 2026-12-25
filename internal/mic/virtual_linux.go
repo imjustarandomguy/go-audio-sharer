@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go-audio-sharer/internal/audio"
@@ -27,7 +28,16 @@ const (
 	fallbackPollPeriod  = 3 * time.Second
 	pactlTimeout        = 3 * time.Second
 	resyncStaleLimit    = 5
+	micAudioQueueSize   = 32
+	playerInitRetryWait = 1 * time.Second
 )
+
+type micAudioPacket struct {
+	seq   uint32
+	epoch uint16
+	f     udpstream.Format
+	pcm   []byte
+}
 
 // VirtualMic manages a user-space PipeWire/PulseAudio virtual microphone
 // ("Audio Sharer Mic") on Linux, monitors when client applications actively
@@ -45,15 +55,9 @@ type VirtualMic struct {
 	wg     sync.WaitGroup
 	once   sync.Once
 
-	playerMu     sync.Mutex
-	active       bool
-	player       *audio.Player
-	playerFmt    udpstream.Format
-	hasSeq       bool
-	lastSeq      uint32
-	lastEpoch    uint16
-	staleRun     int
-	lastStaleSeq uint32
+	activeFlag   atomic.Bool
+	audioCh      chan micAudioPacket
+	stopPlayerCh chan struct{}
 }
 
 // NewVirtualMic creates the PipeWire/PulseAudio virtual microphone modules and
@@ -97,9 +101,11 @@ func NewVirtualMic(onDemandChange func(active bool)) (*VirtualMic, error) {
 		stopDebounce:   defaultStopDebounce,
 		ctx:            ctx,
 		cancel:         cancel,
+		audioCh:        make(chan micAudioPacket, micAudioQueueSize),
+		stopPlayerCh:   make(chan struct{}, 1),
 	}
 
-	vm.wg.Add(1)
+	vm.wg.Add(3)
 	go func() {
 		defer vm.wg.Done()
 		timer := time.NewTimer(200 * time.Millisecond)
@@ -111,8 +117,7 @@ func NewVirtualMic(onDemandChange func(active bool)) (*VirtualMic, error) {
 			restoreAudioDefaultsIfHijacked(prevDefaultSink, prevDefaultSource)
 		}
 	}()
-
-	vm.wg.Add(1)
+	go vm.audioWorker()
 	go vm.watchLoop()
 	return vm, nil
 }
@@ -372,7 +377,11 @@ func (v *VirtualMic) watchLoop() {
 	defer v.wg.Done()
 
 	eventsCh := make(chan struct{}, 1)
-	go v.subscribeLoop(eventsCh)
+	v.wg.Add(1)
+	go func() {
+		defer v.wg.Done()
+		v.subscribeLoop(eventsCh)
+	}()
 
 	runDemandWatcher(v.ctx, eventsCh, fallbackPollPeriod, v.stopDebounce, v.probeActive, v.applyDemand)
 }
@@ -502,12 +511,13 @@ func runDemandWatcher(
 }
 
 func (v *VirtualMic) applyDemand(active bool) {
-	v.playerMu.Lock()
-	v.active = active
-	if !active {
-		v.closePlayerLocked()
+	v.activeFlag.Store(active)
+	if !active && v.stopPlayerCh != nil {
+		select {
+		case v.stopPlayerCh <- struct{}{}:
+		default:
+		}
 	}
-	v.playerMu.Unlock()
 
 	if active {
 		log.Printf("Virtual microphone %q active (recording client detected)", VirtualSourceDesc)
@@ -519,81 +529,144 @@ func (v *VirtualMic) applyDemand(active bool) {
 	}
 }
 
-func (v *VirtualMic) closePlayerLocked() {
-	if v.player != nil {
-		v.player.Close()
-		v.player = nil
+// WriteAudio enqueues incoming reverse-mic PCM packets for asynchronous
+// playback into the virtual mic null sink without blocking the UDP read loop.
+func (v *VirtualMic) WriteAudio(seq uint32, epoch uint16, f udpstream.Format, pcm []byte) {
+	if v == nil || len(pcm) == 0 || !f.Valid() || !v.activeFlag.Load() {
+		return
 	}
-	v.hasSeq = false
-	v.staleRun = 0
+	pkt := micAudioPacket{
+		seq:   seq,
+		epoch: epoch,
+		f:     f,
+		pcm:   append([]byte(nil), pcm...),
+	}
+	select {
+	case v.audioCh <- pkt:
+	default:
+		// Drop oldest queued packet to stay on live mic audio.
+		select {
+		case <-v.audioCh:
+		default:
+		}
+		select {
+		case v.audioCh <- pkt:
+		default:
+		}
+	}
 }
 
-// WriteAudio plays incoming reverse-mic PCM packets into the virtual mic null
-// sink while an application is actively recording from it.
-func (v *VirtualMic) WriteAudio(seq uint32, epoch uint16, f udpstream.Format, pcm []byte) {
-	if v == nil || len(pcm) == 0 || !f.Valid() {
-		return
-	}
+func (v *VirtualMic) audioWorker() {
+	defer v.wg.Done()
 
-	v.playerMu.Lock()
-	defer v.playerMu.Unlock()
+	var (
+		player        *audio.Player
+		playerFmt     udpstream.Format
+		hasSeq        bool
+		lastSeq       uint32
+		lastEpoch     uint16
+		staleRun      int
+		lastStaleSeq  uint32
+		nextInitRetry time.Time
+	)
 
-	if !v.active {
-		return
+	closePlayer := func() {
+		if player != nil {
+			player.Close()
+			player = nil
+		}
+		hasSeq = false
+		staleRun = 0
+		nextInitRetry = time.Time{}
 	}
+	defer closePlayer()
 
-	// Sequence dedup and epoch resync.
-	if v.hasSeq && epoch != v.lastEpoch {
-		v.hasSeq = false
-		v.staleRun = 0
-	}
-	if v.hasSeq {
-		diff := int32(seq - v.lastSeq)
-		if diff <= 0 {
-			if v.staleRun > 0 && int32(seq-v.lastStaleSeq) > 0 {
-				v.staleRun++
-			} else {
-				v.staleRun = 1
-			}
-			v.lastStaleSeq = seq
-			if v.staleRun < resyncStaleLimit {
+	drainQueue := func() {
+		for {
+			select {
+			case <-v.audioCh:
+			default:
 				return
 			}
-			v.staleRun = 0
-		} else {
-			v.staleRun = 0
 		}
 	}
-	v.hasSeq = true
-	v.lastSeq = seq
-	v.lastEpoch = epoch
 
-	if v.player == nil || v.playerFmt != f {
-		if v.player != nil {
-			v.player.Close()
-			v.player = nil
-		}
-		p, err := audio.NewPlayer(audio.Config{
-			SampleRate:    f.SampleRate,
-			Channels:      f.Channels,
-			BitsPerSample: f.BitsPerSample,
-			BufferMs:      20,
-			Device:        v.sinkDesc,
-		})
-		if err != nil {
-			log.Printf("Virtual mic player init error: %v", err)
+	for {
+		select {
+		case <-v.ctx.Done():
 			return
+		case <-v.stopPlayerCh:
+			if !v.activeFlag.Load() {
+				closePlayer()
+				drainQueue()
+			}
+		case pkt := <-v.audioCh:
+			if !v.activeFlag.Load() {
+				closePlayer()
+				continue
+			}
+
+			// Sequence dedup and epoch resync.
+			if hasSeq && pkt.epoch != lastEpoch {
+				hasSeq = false
+				staleRun = 0
+			}
+			if hasSeq {
+				diff := int32(pkt.seq - lastSeq)
+				if diff <= 0 {
+					if staleRun > 0 && int32(pkt.seq-lastStaleSeq) > 0 {
+						staleRun++
+					} else {
+						staleRun = 1
+					}
+					lastStaleSeq = pkt.seq
+					if staleRun < resyncStaleLimit {
+						continue
+					}
+					staleRun = 0
+				} else {
+					staleRun = 0
+				}
+			}
+			hasSeq = true
+			lastSeq = pkt.seq
+			lastEpoch = pkt.epoch
+
+			if player == nil || playerFmt != pkt.f {
+				if player != nil {
+					player.Close()
+					player = nil
+				}
+				if !nextInitRetry.IsZero() && time.Now().Before(nextInitRetry) {
+					continue
+				}
+				p, err := audio.NewPlayer(audio.Config{
+					SampleRate:    pkt.f.SampleRate,
+					Channels:      pkt.f.Channels,
+					BitsPerSample: pkt.f.BitsPerSample,
+					BufferMs:      20,
+					Device:        v.sinkDesc,
+					StrictDevice:  true,
+				})
+				if err != nil {
+					log.Printf("Virtual mic player init error: %v", err)
+					nextInitRetry = time.Now().Add(playerInitRetryWait)
+					continue
+				}
+				if err := p.Start(); err != nil {
+					log.Printf("Virtual mic player start error: %v", err)
+					p.Close()
+					nextInitRetry = time.Now().Add(playerInitRetryWait)
+					continue
+				}
+				player = p
+				playerFmt = pkt.f
+				nextInitRetry = time.Time{}
+			}
+
+			_ = player.Write(pkt.pcm)
 		}
-		if err := p.Start(); err != nil {
-			log.Printf("Virtual mic player start error: %v", err)
-			p.Close()
-			return
-		}
-		v.player = p
-		v.playerFmt = f
 	}
-
-	_ = v.player.Write(pcm)
 }
 
 // Close stops monitoring, closes the virtual mic player, and unloads the
@@ -603,13 +676,9 @@ func (v *VirtualMic) Close() {
 		return
 	}
 	v.once.Do(func() {
+		v.activeFlag.Store(false)
 		v.cancel()
 		v.wg.Wait()
-
-		v.playerMu.Lock()
-		v.active = false
-		v.closePlayerLocked()
-		v.playerMu.Unlock()
 
 		unloadModule(v.remapSrcModID)
 		unloadModule(v.nullSinkModID)

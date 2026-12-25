@@ -53,9 +53,18 @@ func parseCards(output string) []btCard {
 				continue
 			}
 
-			// Detect top-level section headers (single tab or 1-4 leading spaces).
-			indent := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
-			if indent <= 4 {
+			// Detect top-level card section headers (exactly one leading tab in
+			// pactl output, or <=4 leading spaces when space-indented). Deeper
+			// blocks such as "\t\t\tProperties:" inside Ports must not overwrite
+			// the card-level section state.
+			var isTopLevel bool
+			if strings.HasPrefix(rawLine, "\t") {
+				isTopLevel = !strings.HasPrefix(rawLine, "\t\t")
+			} else {
+				indent := len(rawLine) - len(strings.TrimLeft(rawLine, " "))
+				isTopLevel = indent <= 4
+			}
+			if isTopLevel {
 				switch {
 				case strings.HasPrefix(trimmed, "Name:"):
 					card.Name = strings.TrimSpace(strings.TrimPrefix(trimmed, "Name:"))

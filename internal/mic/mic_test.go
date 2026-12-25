@@ -217,3 +217,49 @@ func TestControllerCloseRestoresBTProfileEvenWhenStillWanted(t *testing.T) {
 		t.Fatalf("restoreCalls on Close = %d, want 1", restored)
 	}
 }
+
+func TestControllerRetriesAfterInitialCaptureFailure(t *testing.T) {
+	var attempts atomic.Int32
+	startedCh := make(chan struct{}, 2)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Controller{
+		cfg: ControllerConfig{
+			SampleRate: 16000,
+			Channels:   1,
+			BufferMs:   20,
+		},
+		newCapture: func(_ audio.Config, onData func(pcm []byte)) (micCapturer, error) {
+			n := attempts.Add(1)
+			if n == 1 {
+				return &mockCapture{failCount: 1, onData: onData}, nil
+			}
+			select {
+			case startedCh <- struct{}{}:
+			default:
+			}
+			return &mockCapture{onData: onData}, nil
+		},
+		settleWait:      5 * time.Millisecond,
+		retryWait:       5 * time.Millisecond,
+		failedRetryWait: 20 * time.Millisecond,
+		captureRetries:  1,
+		notifyCh:        make(chan struct{}, 1),
+		ctx:             ctx,
+		cancel:          cancel,
+		done:            make(chan struct{}),
+	}
+	go c.run()
+	defer c.Close()
+
+	// Send wanted=true once; first attempt fails, controller must retry automatically.
+	c.SetWanted(true)
+	select {
+	case <-startedCh:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for controller to recover after initial capture failure")
+	}
+	if attempts.Load() < 2 {
+		t.Fatalf("attempts = %d, want >= 2", attempts.Load())
+	}
+}

@@ -20,6 +20,7 @@ const (
 	defaultReapInterval = 1 * time.Second
 	defaultMaxPeers     = 64
 	socketBufferBytes   = 256 * 1024
+	micPeerIdleTimeout  = 1 * time.Second
 )
 
 // AudioSource is the capture subscription interface implemented by *audio.Recorder.
@@ -47,11 +48,13 @@ type Server struct {
 	reapInterval time.Duration
 	maxPeers     int
 
-	mu         sync.RWMutex
-	peers      map[string]*udpPeer
-	closed     bool
-	onMediaKey func(key uint8)
-	onMicAudio func(seq uint32, epoch uint16, f Format, pcm []byte)
+	mu          sync.RWMutex
+	peers       map[string]*udpPeer
+	closed      bool
+	onMediaKey  func(key uint8)
+	onMicAudio  func(seq uint32, epoch uint16, f Format, pcm []byte)
+	micPeerKey  string
+	micPeerLast time.Time
 
 	micCtrlActive atomic.Bool
 	micWanted     atomic.Bool
@@ -131,16 +134,20 @@ func (s *Server) SetMicWanted(wanted bool) {
 	s.micCtrlActive.Store(true)
 	s.micWanted.Store(wanted)
 
-	s.mu.RLock()
+	s.mu.Lock()
+	if !wanted {
+		s.micPeerKey = ""
+		s.micPeerLast = time.Time{}
+	}
 	if s.closed || len(s.peers) == 0 {
-		s.mu.RUnlock()
+		s.mu.Unlock()
 		return
 	}
 	targets := make([]*net.UDPAddr, 0, len(s.peers))
 	for _, peer := range s.peers {
 		targets = append(targets, peer.addr)
 	}
-	s.mu.RUnlock()
+	s.mu.Unlock()
 
 	var ctrl [MicCtrlSize]byte
 	EncodeMicCtrl(ctrl[:], s.epoch, wanted)
@@ -280,12 +287,23 @@ func (s *Server) handleMicAudio(raddr *net.UDPAddr, seq uint32, epoch uint16, f 
 		return
 	}
 	addrKey := raddr.String()
-	s.mu.RLock()
+	now := time.Now()
+	s.mu.Lock()
 	_, exists := s.peers[addrKey]
 	fn := s.onMicAudio
 	closed := s.closed
-	s.mu.RUnlock()
-	if closed || !exists || fn == nil {
+	allowed := false
+	if !closed && exists && fn != nil {
+		// Accept reverse mic audio from only one active peer at a time so
+		// concurrent clients cannot interleave and corrupt the virtual mic stream.
+		if s.micPeerKey == "" || s.micPeerKey == addrKey || now.Sub(s.micPeerLast) >= micPeerIdleTimeout {
+			s.micPeerKey = addrKey
+			s.micPeerLast = now
+			allowed = true
+		}
+	}
+	s.mu.Unlock()
+	if !allowed {
 		return
 	}
 	fn(seq, epoch, f, payload)
@@ -363,6 +381,10 @@ func (s *Server) handleBye(raddr *net.UDPAddr, clientID uint64) {
 		return
 	}
 	delete(s.peers, key)
+	if s.micPeerKey == key {
+		s.micPeerKey = ""
+		s.micPeerLast = time.Time{}
+	}
 	if s.registry != nil {
 		s.registry.Remove(regKey)
 	}
@@ -391,6 +413,10 @@ func (s *Server) reapLoop() {
 			for key, peer := range s.peers {
 				if now.Sub(peer.lastSeen) > s.peerTimeout {
 					delete(s.peers, key)
+					if s.micPeerKey == key {
+						s.micPeerKey = ""
+						s.micPeerLast = time.Time{}
+					}
 					if s.registry != nil {
 						s.registry.Remove("udp:" + key)
 					}

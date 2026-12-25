@@ -986,3 +986,90 @@ func TestLatencyModePacketRoundTripAndBroadcast(t *testing.T) {
 	cancel()
 	<-runDone
 }
+
+func TestServerSingleActiveMicPeerAndFailover(t *testing.T) {
+	srvConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	srv := mustNewServer(t, srvConn, newMockAudioSource(), Format{SampleRate: 48000, Channels: 2, BitsPerSample: 16}, nil)
+
+	var (
+		mu       sync.Mutex
+		received []byte
+	)
+	gotPeer2 := make(chan struct{}, 1)
+	srv.SetMicAudioHandler(func(_ uint32, _ uint16, _ Format, pcm []byte) {
+		mu.Lock()
+		received = append(received, pcm...)
+		if len(pcm) > 0 && pcm[0] == 'B' {
+			select {
+			case gotPeer2 <- struct{}{}:
+			default:
+			}
+		}
+		mu.Unlock()
+	})
+	srv.SetMicWanted(true)
+
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		_ = srv.Serve()
+	}()
+	defer func() {
+		srv.Close()
+		<-srvDone
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	c1, err := net.DialUDP("udp4", nil, srvConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatalf("DialUDP c1: %v", err)
+	}
+	defer c1.Close()
+	s1, _, err := Handshake(ctx, c1, time.Second)
+	if err != nil {
+		t.Fatalf("Handshake s1: %v", err)
+	}
+
+	c2, err := net.DialUDP("udp4", nil, srvConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatalf("DialUDP c2: %v", err)
+	}
+	defer c2.Close()
+	s2, _, err := Handshake(ctx, c2, time.Second)
+	if err != nil {
+		t.Fatalf("Handshake s2: %v", err)
+	}
+	defer s2.Close()
+
+	micFmt := Format{SampleRate: 16000, Channels: 1, BitsPerSample: 16}
+	// Peer 1 claims the active mic slot.
+	_ = s1.SendMicAudio(micFmt, []byte{'A', 'A'})
+	time.Sleep(25 * time.Millisecond)
+
+	// Peer 2 sending simultaneously must be suppressed while Peer 1 is active.
+	_ = s2.SendMicAudio(micFmt, []byte{'B', 'B'})
+	time.Sleep(35 * time.Millisecond)
+
+	mu.Lock()
+	if !bytes.Equal(received, []byte{'A', 'A'}) {
+		mu.Unlock()
+		t.Fatalf("interleaved mic audio = %q, want %q", received, "AA")
+	}
+	mu.Unlock()
+
+	// Once Peer 1 disconnects (BYE), Peer 2 must be able to take over immediately.
+	s1.Close()
+	time.Sleep(30 * time.Millisecond)
+	_ = s2.SendMicAudio(micFmt, []byte{'B', 'B'})
+
+	select {
+	case <-gotPeer2:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for peer 2 mic failover after peer 1 BYE")
+	}
+}

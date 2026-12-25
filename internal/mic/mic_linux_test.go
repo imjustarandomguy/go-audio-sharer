@@ -163,6 +163,12 @@ Card #54
 		headset-head-unit: Headset Head Unit (HSP/HFP) (sinks: 1, sources: 1, priority: 1, available: yes)
 		headset-head-unit-cvsd: Headset Head Unit (HSP/HFP, codec CVSD) (sinks: 1, sources: 1, priority: 1, available: yes)
 	Active Profile: a2dp-sink-aac
+	Ports:
+		headphone-output: Headphone (type: Headphones, priority: 200, available: yes)
+			Properties:
+				device.description = "Port Override Should Be Ignored"
+				device.alias = "Port Alias Should Be Ignored"
+			Part of profile(s): a2dp-sink, a2dp-sink-aac
 `
 
 	cards := parseCards(pactlCards)
