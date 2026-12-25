@@ -149,6 +149,7 @@ func main() {
 		var statusItem *systray.MenuItem
 		var latencyItem *systray.MenuItem
 		var menuCancel context.CancelFunc
+		var lastMenuMode audio.LatencyMode
 
 		rebuild = func() {
 			if menuCancel != nil {
@@ -238,6 +239,7 @@ func main() {
 
 			latencyMenu := systray.AddMenuItem("Latency Mode", "Set target playback latency preset")
 			curMode := app.LatencyMode()
+			lastMenuMode = curMode
 			for _, p := range audio.LatencyProfiles() {
 				preset := latencyMenu.AddSubMenuItemCheckbox(p.Label, "", curMode == p.Mode)
 				pp := p
@@ -269,8 +271,12 @@ func main() {
 			onClick(menuCtx, quitItem, func() {
 				// Guarantee the process exits even if an OS audio driver or tray call stalls.
 				time.AfterFunc(3*time.Second, func() { os.Exit(0) })
-				if menuCancel != nil {
-					menuCancel()
+				rebuildMu.Lock()
+				cancel := menuCancel
+				menuCancel = nil
+				rebuildMu.Unlock()
+				if cancel != nil {
+					cancel()
 				}
 				app.Stop()
 				systray.Quit()
@@ -278,15 +284,21 @@ func main() {
 		}
 
 		app.SetStatusCallback(func() {
+			curMode := app.LatencyMode()
 			rebuildMu.Lock()
 			item := statusItem
+			modeChanged := lastMenuMode != 0 && curMode != lastMenuMode
 			rebuildMu.Unlock()
+			if modeChanged {
+				safeRebuild()
+				return
+			}
 			if item != nil {
 				item.SetTitle("Status: " + app.Status())
 			}
 		})
 
-		rebuild()
+		safeRebuild()
 
 		// Update the live latency display while connected. Only touch the menu
 		// item when the displayed text actually changes, so the open popup isn't
@@ -362,12 +374,12 @@ func sameDevices(a, b []audio.DeviceDesc) bool {
 // runHeadless runs the client without a tray icon, printing status to the
 // terminal and exiting on SIGINT/SIGTERM. Useful for testing and scripting.
 func runHeadless(app *client.App, autoConnect bool) {
-	if autoConnect {
-		app.Start()
-	}
 	app.SetStatusCallback(func() {
 		fmt.Printf("[client] %s\n", app.Status())
 	})
+	if autoConnect {
+		app.Start()
+	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

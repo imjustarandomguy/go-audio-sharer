@@ -29,11 +29,9 @@ import (
 	webpage "go-audio-sharer/internal/web"
 )
 
-var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool {
-		return true
-	},
-}
+// Use gorilla/websocket's default same-origin CheckOrigin so arbitrary websites
+// cannot open cross-origin WebSocket connections to exfiltrate local audio.
+var upgrader = websocket.Upgrader{}
 
 // execCommand opens a URL in the user's default browser.
 func execCommand(url string) error {
@@ -462,14 +460,18 @@ func main() {
 				rebuildClients()
 			})
 			onClick(menuCtx, quitItem, func() {
-				if menuCancel != nil {
-					menuCancel()
+				rebuildMu.Lock()
+				cancel := menuCancel
+				menuCancel = nil
+				rebuildMu.Unlock()
+				if cancel != nil {
+					cancel()
 				}
 				systray.Quit()
 			})
 		}
 
-		rebuild()
+		safeRebuild(&rebuildMu, rebuild)
 
 		// Refresh the connected-clients count, but only touch the menu item when
 		// the count actually changes (avoids re-rendering the open popup on KDE).

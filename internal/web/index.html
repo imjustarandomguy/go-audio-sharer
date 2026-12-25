@@ -272,7 +272,12 @@ btn.onclick = async function() {
         ].join('\n');
 
         const blob = new Blob([code], { type: 'application/javascript' });
-        await ctx.audioWorklet.addModule(URL.createObjectURL(blob));
+        const blobUrl = URL.createObjectURL(blob);
+        try {
+          await ctx.audioWorklet.addModule(blobUrl);
+        } finally {
+          URL.revokeObjectURL(blobUrl);
+        }
         processorRegistered = true;
 
         node = new AudioWorkletNode(ctx, 'audio-sharer-processor', {

@@ -74,6 +74,15 @@ func (a *App) updateStatus(s string) {
 	}
 }
 
+func (a *App) notifyStatus() {
+	a.mu.Lock()
+	cb := a.onState
+	a.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
 func (a *App) Status() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -217,7 +226,7 @@ func (a *App) Reload() {
 	a.mu.Lock()
 	a.cfg = nc
 	a.mu.Unlock()
-	a.updateStatus(a.Status())
+	a.notifyStatus()
 }
 
 func (a *App) streamLoop(ctx context.Context, wake <-chan struct{}) {
@@ -367,7 +376,11 @@ func (a *App) connectAndStream(ctx context.Context, onConnected func()) error {
 		}
 		mkRecv.SetDeviceHint(hint)
 		mkRecv.SetActive(true)
+		p.SetDeviceChangeCallback(func(name string) {
+			mkRecv.SetDeviceHint(name)
+		})
 		defer func() {
+			p.SetDeviceChangeCallback(nil)
 			mkRecv.SetActive(false)
 			mkRecv.SetDeviceHint("")
 			mkRecv.SetHandler(nil)
@@ -417,7 +430,7 @@ func (a *App) connectAndStream(ctx context.Context, onConnected func()) error {
 				a.mu.Lock()
 				a.cfg.LatencyMs = prof.ClientBufferMs
 				a.mu.Unlock()
-				a.updateStatus(a.Status())
+				a.notifyStatus()
 			}
 		}
 	}()
