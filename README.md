@@ -21,6 +21,7 @@ A high-performance, low-latency UDP and WebSocket service for streaming system l
 - **Device Selection & Default Following**: Pin capture/playback to a specific audio device or automatically follow OS default device changes.
 - **AVRCP / MPRIS2 Media Key Forwarding (Linux)**: Forward Bluetooth earbud or desktop media keys (Play/Pause, Next, Previous, Stop) from the client back to the server over the same UDP port.
 - **On-Demand Bidirectional Microphone (Linux)**: Create a PipeWire/PulseAudio virtual microphone (`Audio Sharer Mic`) on the server that only requests mic audio from the client while an app is actively recording—with automatic Bluetooth A2DP ↔ HFP profile switching on the client.
+- **Live Latency Presets & Sleep Inhibition**: Switch end-to-end latency presets (`Turbo`, `Low`, `Normal`, `Smooth`) live from the server tray with automatic sync to connected clients, and automatically inhibit Linux auto-suspend while actively streaming.
 - **Configurable**: Adjustable sample rate, channels, buffer size, target latency, and playback volume (16-bit PCM).
 
 ## Build
@@ -67,18 +68,19 @@ The server runs on Linux and captures system loopback audio from a PulseAudio or
 ./audio_server [flags]
 ```
 
-| Flag         | Description                                          | Default    |
-|--------------|------------------------------------------------------|------------|
-| `-port`      | UDP port to listen on                                | `5001`     |
-| `-bind`      | Optional IP address to bind the UDP listener to      | (all)      |
-| `-device`    | Audio device to loopback from (substring match)      | (default)  |
-| `-buffer-ms` | Capture buffer size in milliseconds                  | `10`       |
-| `-rate`      | Sample rate in Hz                                    | `48000`    |
-| `-channels`  | Number of audio channels                             | `2`        |
-| `-web-addr`    | Listen address for the HTTP/WebSocket web player                                   | `:8080`    |
-| `-no-tray`     | Run headless without a system tray icon                                            | `false`    |
-| `-virtual-mic` | Create a PipeWire/PulseAudio virtual mic (`Audio Sharer Mic`) with on-demand return audio (Linux) | `false` |
-| `-media-keys`  | Dispatch incoming client MPRIS2/AVRCP media keys to local media players (Linux)    | `true`     |
+| Flag            | Description                                                                                        | Default   |
+|-----------------|----------------------------------------------------------------------------------------------------|-----------|
+| `-port`         | UDP port to listen on                                                                              | `5001`    |
+| `-bind`         | Optional IP address to bind the UDP listener to                                                    | (all)     |
+| `-device`       | Audio device to loopback from (substring match)                                                    | (default) |
+| `-latency-mode` | End-to-end latency preset: `turbo`, `low`, `normal`, or `smooth` (empty = use saved server config) | (config)  |
+| `-buffer-ms`    | Capture buffer size in milliseconds (overrides preset capture buffer when explicitly set)          | `10`      |
+| `-rate`         | Sample rate in Hz                                                                                  | `48000`   |
+| `-channels`     | Number of audio channels                                                                           | `2`       |
+| `-web-addr`     | Listen address for the HTTP/WebSocket web player                                                   | `:8080`   |
+| `-no-tray`      | Run headless without a system tray icon                                                            | `false`   |
+| `-virtual-mic`  | Create a PipeWire/PulseAudio virtual mic (`Audio Sharer Mic`) with on-demand return audio (Linux)  | `false`   |
+| `-media-keys`   | Dispatch incoming client MPRIS2/AVRCP media keys to local media players (Linux)                    | `true`    |
 
 Audio is streamed as **16-bit signed little-endian PCM**.
 
@@ -92,6 +94,7 @@ The server tray menu displays the active UDP and web player addresses and provid
 - **Connected clients** count (updated live across UDP and WebSocket clients)
 - **Open Web Player** (launches the web player in the default browser)
 - **Audio Device**: select a specific output device to loop back, or *Default (follow)* to track system default changes
+- **Latency Mode**: switch between `Turbo (Wired)`, `Low (Balanced)`, `Normal (Wi-Fi)`, and `Smooth (High Stability)`—persisted in `~/.config/audio-sharer/server.json` and broadcast live to connected clients
 - **Restart**: re-initialize audio capture
 - **Quit**
 
@@ -125,17 +128,18 @@ systemctl --user enable --now audio-sharer
 ./audio_client [flags]
 ```
 
-| Flag           | Description                                                | Default     |
-|----------------|------------------------------------------------------------|-------------|
-| `-server`      | Server address override (`host:port`)                      | (config)    |
-| `-device`      | Audio output device override (substring match)             | (config)    |
-| `-latency`     | Playback latency override in ms (`0` = use config)         | `0`         |
-| `-autoconnect`     | Connect automatically on launch                                                        | `true`  |
-| `-no-tray`         | Run headless without a tray icon; print status to terminal                             | `false` |
-| `-media-keys`      | Export MPRIS2 player to forward local/Bluetooth AVRCP media keys to the server (Linux) | `false` |
-| `-mic`             | Stream reverse microphone audio on demand when requested by the server                 | `false` |
-| `-mic-device`      | Microphone input device override (substring match)                                     | (auto)  |
-| `-bt-auto-profile` | Automatically switch matching Bluetooth card A2DP ↔ HFP while `-mic` is active (Linux) | `true`  |
+| Flag               | Description                                                                            | Default  |
+|--------------------|----------------------------------------------------------------------------------------|----------|
+| `-server`          | Server address override (`host:port`)                                                  | (config) |
+| `-device`          | Audio output device override (substring match)                                         | (config) |
+| `-latency`         | Playback latency override in ms (`0` = use config / server preset; pins client)        | `0`      |
+| `-latency-mode`    | Playback latency preset override (`turbo`, `low`, `normal`, `smooth`; pins client)     | (config) |
+| `-autoconnect`     | Connect automatically on launch                                                        | `true`   |
+| `-no-tray`         | Run headless without a tray icon; print status to terminal                             | `false`  |
+| `-media-keys`      | Export MPRIS2 player to forward local/Bluetooth AVRCP media keys to the server (Linux) | `false`  |
+| `-mic`             | Stream reverse microphone audio on demand when requested by the server                 | `false`  |
+| `-mic-device`      | Microphone input device override (substring match)                                     | (auto)   |
+| `-bt-auto-profile` | Automatically switch matching Bluetooth card A2DP ↔ HFP while `-mic` is active (Linux) | `true`   |
 
 Example with CLI overrides:
 
@@ -155,19 +159,20 @@ Right-click the client tray icon to access:
 - **Network Interface**: bind to a specific LAN interface (e.g. `Ethernet` or `Wi-Fi`) or use *Automatic (default)*
 - **Audio Device**: pin playback to a specific output device or use *Default (follow)* to track the OS default output
 - **Volume**: `Mute`, `25%`, `50%`, `75%`, `100%`
-- **Latency**: target playback buffer presets (`5 ms` – `100 ms`)
+- **Latency Mode**: named playback latency presets (`Turbo (Wired)`, `Low (Balanced)`, `Normal (Wi-Fi)`, `Smooth (High Stability)`) synced live with the server unless pinned via CLI flags
 - **Status & Live Latency**: current connection state and buffered playback latency readout
 
 ### Windows Client
 
 `audio_client.exe` is built as a Windows GUI application (`-H windowsgui`) so it runs in the system tray without a console window. To launch it automatically on sign-in, place a shortcut to `audio_client.exe` in the Startup folder (`Win+R` → `shell:startup`).
 
-### Configuration File
+### Configuration Files
 
-Client settings are persisted as JSON:
+Client and server settings are persisted as JSON:
 
-- **Linux**: `~/.config/audio-sharer/client.json`
-- **Windows**: `%APPDATA%\audio-sharer\client.json`
+- **Client (Linux)**: `~/.config/audio-sharer/client.json`
+- **Client (Windows)**: `%APPDATA%\audio-sharer\client.json`
+- **Server (Linux)**: `~/.config/audio-sharer/server.json` (stores `latency_mode`)
 
 ```json
 {

@@ -49,9 +49,10 @@ LATENCY_MS="${LATENCY_MS:-}"
 LAPTOP_CLIENT_BIN="${LAPTOP_CLIENT_BIN:-}"
 REMOTE_SINK_NAME="${REMOTE_SINK_NAME:-audio_sharer_remote}"
 REMOTE_SINK_DESC="${REMOTE_SINK_DESC:-Remote Audio}"
-WATCHER_PID_FILE="${WATCHER_PID_FILE:-/tmp/remote-audio-watcher.pid}"
+RUNTIME_STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+WATCHER_PID_FILE="${WATCHER_PID_FILE:-${RUNTIME_STATE_DIR}/remote-audio-watcher.pid}"
 WATCHER_UNIT="${WATCHER_UNIT:-remote-audio-watcher.service}"
-PREV_SINK_FILE="${PREV_SINK_FILE:-/tmp/remote-audio-prev-sink}"
+PREV_SINK_FILE="${PREV_SINK_FILE:-${RUNTIME_STATE_DIR}/remote-audio-prev-sink}"
 
 SSH_OPTS=(
   -o BatchMode=yes
@@ -120,6 +121,7 @@ wake_laptop_if_needed() {
   notify "Remote Audio" "Waking remote laptop..."
   send_wol "$LAPTOP_WIRED_MAC" "$WIRED_BROADCAST_IP"
   send_wol "$LAPTOP_WIRED_MAC" "$BROADCAST_IP"
+  # shellcheck disable=SC2086
   for wmac in $LAPTOP_WIFI_MACS; do
     send_wol "$wmac" "$BROADCAST_IP"
   done
@@ -133,6 +135,8 @@ wake_laptop_if_needed() {
     # Re-send WoL every 4 seconds in case a packet was missed.
     if (( (deadline - SECONDS) % 4 == 0 )); then
       send_wol "$LAPTOP_WIRED_MAC" "$WIRED_BROADCAST_IP"
+      send_wol "$LAPTOP_WIRED_MAC" "$BROADCAST_IP"
+      # shellcheck disable=SC2086
       for wmac in $LAPTOP_WIFI_MACS; do
         send_wol "$wmac" "$BROADCAST_IP"
       done
@@ -261,7 +265,7 @@ fi
 if [[ "$mode" == "earbuds" && -n "$bt_mac" ]] && command -v bluetoothctl >/dev/null 2>&1; then
   have_earbuds_sink() {
     if [[ -n "$target_device" ]]; then
-      pactl list sinks 2>/dev/null | grep -qi -- "$target_device"
+      pactl list sinks 2>/dev/null | grep -Fqi -- "$target_device"
     else
       bluetoothctl info "$bt_mac" 2>/dev/null | grep -q "BREDR.Connected: yes"
     fi
@@ -269,7 +273,8 @@ if [[ "$mode" == "earbuds" && -n "$bt_mac" ]] && command -v bluetoothctl >/dev/n
   if ! have_earbuds_sink; then
     # Prefer classic BR/EDR A2DP so dual-mode earbuds don't stay LE-only (no audio sink).
     bluetoothctl bearer "$bt_mac" bredr >/dev/null 2>&1 || true
-    dev_path="/org/bluez/hci0/dev_${bt_mac//:/_}"
+    bt_mac_upper="${bt_mac^^}"
+    dev_path="/org/bluez/hci0/dev_${bt_mac_upper//:/_}"
     if command -v busctl >/dev/null 2>&1; then
       busctl call org.bluez "$dev_path" org.bluez.Device1 ConnectProfile s "0000110b-0000-1000-8000-00805f9b34fb" >/dev/null 2>&1 || true
     fi
@@ -324,7 +329,11 @@ if [[ -n "$latency_ms" ]]; then
   args+=(-latency "$latency_ms")
 fi
 
-nohup "$client_bin" "${args[@]}" >/tmp/audio_client.log 2>&1 </dev/null &
+client_log="${XDG_RUNTIME_DIR}/audio_client.log"
+if [[ ! -d "$XDG_RUNTIME_DIR" || ! -w "$XDG_RUNTIME_DIR" ]]; then
+  client_log="/tmp/audio_client-${uid}.log"
+fi
+nohup "$client_bin" "${args[@]}" >"$client_log" 2>&1 </dev/null &
 REMOTE_EOF
 }
 
@@ -347,15 +356,22 @@ run_sink_watcher() {
   coproc PACTL_SUB { exec pactl subscribe; }
   WATCHER_PACTL_PID="$PACTL_SUB_PID"
 
+  # Check once immediately in case the user switched away during the settle delay.
   local line current_sink
+  current_sink="$(pactl get-default-sink 2>/dev/null || true)"
+  if [[ -n "$current_sink" && "$current_sink" != "$REMOTE_SINK_NAME" ]]; then
+    rm -f "$PREV_SINK_FILE"
+    stop_remote_client
+    exit 0
+  fi
+
   while IFS= read -r -u "${PACTL_SUB[0]}" line; do
     case "$line" in
       *"on server"*|*"on sink"*)
         current_sink="$(pactl get-default-sink 2>/dev/null || true)"
         if [[ -n "$current_sink" && "$current_sink" != "$REMOTE_SINK_NAME" ]]; then
           rm -f "$PREV_SINK_FILE"
-          ssh -o BatchMode=yes -o ConnectTimeout=2 "$LAPTOP_SSH" \
-            'pkill -TERM -x audio_client 2>/dev/null || true' >/dev/null 2>&1 || true
+          stop_remote_client
           exit 0
         fi
         ;;
