@@ -25,7 +25,7 @@ const (
 	VirtualSourceDesc = "Audio Sharer Mic"
 
 	defaultStopDebounce = 500 * time.Millisecond
-	fallbackPollPeriod  = 3 * time.Second
+	fallbackPollPeriod  = 30 * time.Second
 	pactlTimeout        = 3 * time.Second
 	resyncStaleLimit    = 5
 	micAudioQueueSize   = 32

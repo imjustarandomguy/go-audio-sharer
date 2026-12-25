@@ -182,7 +182,7 @@ btn.onclick = async function() {
   ws.onmessage = async function(e) {
     if (e.data instanceof ArrayBuffer) {
       if (node && node.port) {
-        node.port.postMessage(e.data);
+        node.port.postMessage(e.data, [e.data]);
       } else if (pushChunk) {
         pushChunk(e.data);
       }
@@ -228,6 +228,7 @@ btn.onclick = async function() {
           '  constructor() {',
           '    super();',
           '    this.q = [];',
+          '    this.offset = 0;',
           '    this.curBytes = 0;',
           '    this.maxQueueBytes = ' + maxQueueBytes + ';',
           '    this.port.onmessage = (e) => {',
@@ -236,7 +237,8 @@ btn.onclick = async function() {
           '      this.curBytes += src.byteLength;',
           '      while (this.curBytes > this.maxQueueBytes && this.q.length > 1) {',
           '        const dropped = this.q.shift();',
-          '        this.curBytes -= dropped.byteLength;',
+          '        this.curBytes -= dropped.byteLength - this.offset * 2;',
+          '        this.offset = 0;',
           '      }',
           '    };',
           '  }',
@@ -248,20 +250,24 @@ btn.onclick = async function() {
           '    let fill = 0;',
           '    while (this.q.length > 0 && fill < n) {',
           '      const src = this.q[0];',
-          '      const frames = Math.floor(src.length / ch);',
+          '      const avail = src.length - this.offset;',
+          '      const frames = Math.floor(avail / ch);',
           '      const need = n - fill;',
           '      const take = Math.min(need, frames);',
+          '      const base = this.offset;',
           '      for (let c = 0; c < ch; c++) {',
           '        const chOut = out[c];',
           '        for (let i = 0; i < take; i++) {',
-          '          chOut[fill + i] = src[i * ch + c] / 32768;',
+          '          chOut[fill + i] = src[base + i * ch + c] / 32768;',
           '        }',
           '      }',
           '      if (take < frames) {',
-          '        this.q[0] = src.slice(take * ch);',
+          '        this.offset += take * ch;',
           '        this.curBytes -= take * ch * 2;',
           '      } else {',
-          '        this.curBytes -= this.q.shift().byteLength;',
+          '        this.q.shift();',
+          '        this.curBytes -= avail * 2;',
+          '        this.offset = 0;',
           '      }',
           '      fill += take;',
           '    }',
@@ -294,6 +300,7 @@ btn.onclick = async function() {
       } else {
         // Fallback ScriptProcessorNode path for insecure contexts (e.g. LAN IP over HTTP)
         let q = [];
+        let offset = 0;
         let curBytes = 0;
         pushChunk = function(data) {
           const src = new Int16Array(data);
@@ -301,7 +308,8 @@ btn.onclick = async function() {
           curBytes += src.byteLength;
           while (curBytes > maxQueueBytes && q.length > 1) {
             const dropped = q.shift();
-            curBytes -= dropped.byteLength;
+            curBytes -= dropped.byteLength - offset * 2;
+            offset = 0;
           }
         };
 
@@ -320,20 +328,24 @@ btn.onclick = async function() {
           let fill = 0;
           while (q.length > 0 && fill < n) {
             const src = q[0];
-            const frames = Math.floor(src.length / ch);
+            const avail = src.length - offset;
+            const frames = Math.floor(avail / ch);
             const need = n - fill;
             const take = Math.min(need, frames);
+            const base = offset;
             for (let c = 0; c < ch; c++) {
               const chOut = out.getChannelData(c);
               for (let i = 0; i < take; i++) {
-                chOut[fill + i] = src[i * ch + c] / 32768;
+                chOut[fill + i] = src[base + i * ch + c] / 32768;
               }
             }
             if (take < frames) {
-              q[0] = src.slice(take * ch);
+              offset += take * ch;
               curBytes -= take * ch * 2;
             } else {
-              curBytes -= q.shift().byteLength;
+              q.shift();
+              curBytes -= avail * 2;
+              offset = 0;
             }
             fill += take;
           }

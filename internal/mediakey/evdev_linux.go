@@ -33,7 +33,8 @@ const (
 	keyPauseCD      = 201
 	keyPlay         = 207
 
-	evdevRescanMs = 2000
+	evdevRescanMs    = 2000
+	evdevMaxRescanMs = 15000
 )
 
 // inputEvent matches the Linux kernel struct input_event layout.
@@ -192,6 +193,7 @@ func (g *avrcpGrabber) run(hint string, stopR int, done chan struct{}) {
 	defer close(done)
 
 	loggedErr := make(map[string]bool)
+	rescanMs := evdevRescanMs
 
 	for {
 		if isPipeSignaled(stopR) {
@@ -200,11 +202,13 @@ func (g *avrcpGrabber) run(hint string, stopR int, done chan struct{}) {
 
 		dev, ok := findAVRCPDevice("/sys/class/input", hint)
 		if !ok {
-			if waitStop(stopR, evdevRescanMs) {
+			if waitStop(stopR, rescanMs) {
 				return
 			}
+			rescanMs = min(rescanMs*2, evdevMaxRescanMs)
 			continue
 		}
+		rescanMs = evdevRescanMs
 
 		fd, err := unix.Open(dev.devPath, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		if err != nil {
