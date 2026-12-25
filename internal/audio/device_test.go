@@ -363,3 +363,25 @@ func TestDeviceMonitorSetFilterDuringDebounceSuppressesChange(t *testing.T) {
 		t.Fatalf("expected setFilter during debounce to suppress onChange, got %d", changes.Load())
 	}
 }
+
+func TestMatchMonitorIndexPrefersExactMatch(t *testing.T) {
+	names := []string{
+		"Monitor of Audio Pro",
+		"Monitor of Audio",
+	}
+	if got := matchMonitorIndex(names, "Audio"); got != 1 {
+		t.Fatalf("matchMonitorIndex(\"Audio\") = %d, want 1 (Monitor of Audio)", got)
+	}
+
+	// Substring fallback still works when exact monitor name isn't present.
+	namesSub := []string{
+		"Monitor of Audio Pro Analog Stereo",
+	}
+	if got := matchMonitorIndex(namesSub, "Audio Pro"); got != 0 {
+		t.Fatalf("matchMonitorIndex substring fallback = %d, want 0", got)
+	}
+
+	if got := matchMonitorIndex(namesSub, "HDMI"); got != -1 {
+		t.Fatalf("matchMonitorIndex unmatched = %d, want -1", got)
+	}
+}

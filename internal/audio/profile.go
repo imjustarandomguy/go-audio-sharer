@@ -1,11 +1,7 @@
 package audio
 
 import (
-	"os"
-	"runtime"
-	"strconv"
 	"strings"
-	"sync"
 )
 
 // LatencyMode identifies one of the named end-to-end streaming latency presets
@@ -30,7 +26,6 @@ type LatencyProfile struct {
 	ClientBufferMs int
 	ClientPeriodMs int
 	ClientPeriods  int
-	PulseLatencyMs int
 }
 
 var latencyProfiles = []LatencyProfile{
@@ -43,7 +38,6 @@ var latencyProfiles = []LatencyProfile{
 		ClientBufferMs: 5,
 		ClientPeriodMs: 5,
 		ClientPeriods:  2,
-		PulseLatencyMs: 5,
 	},
 	{
 		Mode:           LatencyModeLow,
@@ -54,7 +48,6 @@ var latencyProfiles = []LatencyProfile{
 		ClientBufferMs: 10,
 		ClientPeriodMs: 10,
 		ClientPeriods:  2,
-		PulseLatencyMs: 10,
 	},
 	{
 		Mode:           LatencyModeNormal,
@@ -65,7 +58,6 @@ var latencyProfiles = []LatencyProfile{
 		ClientBufferMs: 30,
 		ClientPeriodMs: 10,
 		ClientPeriods:  3,
-		PulseLatencyMs: 20,
 	},
 	{
 		Mode:           LatencyModeSmooth,
@@ -76,7 +68,6 @@ var latencyProfiles = []LatencyProfile{
 		ClientBufferMs: 75,
 		ClientPeriodMs: 10,
 		ClientPeriods:  3,
-		PulseLatencyMs: 40,
 	},
 }
 
@@ -127,29 +118,4 @@ func ModeForLatencyMs(ms int) LatencyProfile {
 	default:
 		return ProfileForMode(LatencyModeSmooth)
 	}
-}
-
-var pulseEnvMu sync.Mutex
-
-// withPulseLatency temporarily sets PULSE_LATENCY_MSEC on Linux while calling
-// fn (typically malgo.InitDevice) so libpulse / pipewire-pulse negotiates a
-// matching low-latency graph quantum. Serialized under pulseEnvMu to prevent
-// concurrent env mutation across audio devices in the same process.
-func withPulseLatency(ms int, fn func() error) error {
-	if runtime.GOOS != "linux" || ms <= 0 {
-		return fn()
-	}
-	pulseEnvMu.Lock()
-	defer pulseEnvMu.Unlock()
-
-	prev, hadPrev := os.LookupEnv("PULSE_LATENCY_MSEC")
-	_ = os.Setenv("PULSE_LATENCY_MSEC", strconv.Itoa(ms))
-	defer func() {
-		if hadPrev {
-			_ = os.Setenv("PULSE_LATENCY_MSEC", prev)
-		} else {
-			_ = os.Unsetenv("PULSE_LATENCY_MSEC")
-		}
-	}()
-	return fn()
 }

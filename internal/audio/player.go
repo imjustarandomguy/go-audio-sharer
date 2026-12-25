@@ -93,6 +93,7 @@ type Player struct {
 	config         Config
 	devID          malgo.DeviceID
 	devName        string
+	onDeviceChange func(name string)
 
 	// Consumer-only state (only touched in onData or after device.Stop()).
 	pb playbackState
@@ -177,16 +178,40 @@ func (p *Player) DeviceName() string {
 	return p.devName
 }
 
+// SetDeviceChangeCallback registers a callback fired whenever the playback
+// device opens or switches to a new endpoint.
+func (p *Player) SetDeviceChangeCallback(fn func(name string)) {
+	p.mu.Lock()
+	p.onDeviceChange = fn
+	p.mu.Unlock()
+}
+
 // openAndStartDevice initializes and starts the playback device on the pinned
 // audio context thread. Caller must not hold p.mu around this call.
 func (p *Player) openAndStartDevice() (*malgo.Device, malgo.DeviceID, bool, error) {
 	var (
 		dev     *malgo.Device
 		devID   malgo.DeviceID
+		devName string
 		matched bool
+		onDevCh func(name string)
 	)
 	err := p.ctx.do(func(ctx malgo.Context) error {
-		info, m, err := playbackDeviceMatch(ctx, p.config.Device)
+		p.mu.Lock()
+		cfg := p.config
+		p.mu.Unlock()
+
+		var (
+			info *malgo.DeviceInfo
+			m    bool
+			err  error
+		)
+		if cfg.StrictDevice && cfg.Device != "" {
+			info, err = findPlaybackDeviceStrict(ctx, cfg.Device)
+			m = err == nil
+		} else {
+			info, m, err = playbackDeviceMatch(ctx, cfg.Device)
+		}
 		if err != nil {
 			return err
 		}
@@ -194,9 +219,10 @@ func (p *Player) openAndStartDevice() (*malgo.Device, malgo.DeviceID, bool, erro
 		p.mu.Lock()
 		p.devID = info.ID
 		p.devName = info.Name()
-		cfg := p.config
+		onDevCh = p.onDeviceChange
 		p.mu.Unlock()
-		log.Printf("Playback device: %s", info.Name())
+		devName = info.Name()
+		log.Printf("Playback device: %s", devName)
 
 		// Keep the hardware callback period crisp (5-10 ms) even when the user
 		// selects a larger jitter buffer target (e.g. 30-100 ms), so the extra
@@ -233,14 +259,9 @@ func (p *Player) openAndStartDevice() (*malgo.Device, malgo.DeviceID, bool, erro
 			dc.Playback.DeviceID = info.ID.Pointer()
 		}
 
-		var d *malgo.Device
-		err = withPulseLatency(cfg.PulseLatencyMs, func() error {
-			var initErr error
-			d, initErr = malgo.InitDevice(ctx, dc, malgo.DeviceCallbacks{
-				Data: p.onData,
-				Stop: p.onDeviceStopped,
-			})
-			return initErr
+		d, err := malgo.InitDevice(ctx, dc, malgo.DeviceCallbacks{
+			Data: p.onData,
+			Stop: p.onDeviceStopped,
 		})
 		if err != nil {
 			return fmt.Errorf("could not init playback device: %w", err)
@@ -256,6 +277,9 @@ func (p *Player) openAndStartDevice() (*malgo.Device, malgo.DeviceID, bool, erro
 		matched = m
 		return nil
 	})
+	if err == nil && onDevCh != nil && devName != "" {
+		onDevCh(devName)
+	}
 	return dev, devID, matched, err
 }
 
@@ -828,8 +852,7 @@ func (p *Player) SetLatencyProfile(prof LatencyProfile) error {
 	}
 	changed := p.config.BufferMs != prof.ClientBufferMs ||
 		p.config.PeriodMs != prof.ClientPeriodMs ||
-		p.config.Periods != prof.ClientPeriods ||
-		p.config.PulseLatencyMs != prof.PulseLatencyMs
+		p.config.Periods != prof.ClientPeriods
 	if !changed {
 		p.mu.Unlock()
 		return nil
@@ -851,11 +874,10 @@ func (p *Player) SetLatencyProfile(prof LatencyProfile) error {
 	p.config.BufferMs = prof.ClientBufferMs
 	p.config.PeriodMs = prof.ClientPeriodMs
 	p.config.Periods = prof.ClientPeriods
-	p.config.PulseLatencyMs = prof.PulseLatencyMs
 	p.mu.Unlock()
 
-	log.Printf("Playback latency profile set to %s (buf=%dms period=%dms periods=%d pulse=%dms)",
-		prof.Name, prof.ClientBufferMs, prof.ClientPeriodMs, prof.ClientPeriods, prof.PulseLatencyMs)
+	log.Printf("Playback latency profile set to %s (buf=%dms period=%dms periods=%d)",
+		prof.Name, prof.ClientBufferMs, prof.ClientPeriodMs, prof.ClientPeriods)
 
 	if !wasStarted {
 		return nil

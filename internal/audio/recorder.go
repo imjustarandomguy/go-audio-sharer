@@ -17,14 +17,14 @@ type RecorderStats struct {
 }
 
 type Config struct {
-	SampleRate     int
-	Channels       int
-	BitsPerSample  int
-	BufferMs       int
-	PeriodMs       int // optional hardware callback period override (0 = derive from BufferMs)
-	Periods        int // optional hardware period count (0 = miniaudio default)
-	PulseLatencyMs int // optional Linux PULSE_LATENCY_MSEC hint (0 = unset)
-	Device         string
+	SampleRate    int
+	Channels      int
+	BitsPerSample int
+	BufferMs      int
+	PeriodMs      int // optional hardware callback period override (0 = derive from BufferMs)
+	Periods       int // optional hardware period count (0 = miniaudio default)
+	Device        string
+	StrictDevice  bool // fail instead of falling back to OS default when Device is not found
 }
 
 type Recorder struct {
@@ -135,25 +135,23 @@ func (r *Recorder) Device() string {
 	return r.config.Device
 }
 
-// SetLatencyProfile updates capture buffering and PulseAudio/PipeWire latency
-// hints and restarts capture if currently recording.
+// SetLatencyProfile updates capture buffering and restarts capture if
+// currently recording.
 func (r *Recorder) SetLatencyProfile(p LatencyProfile) {
 	r.opMu.Lock()
 	defer r.opMu.Unlock()
 
 	r.mu.Lock()
 	changed := r.config.BufferMs != p.ServerBufferMs ||
-		r.config.Periods != p.ServerPeriods ||
-		r.config.PulseLatencyMs != p.PulseLatencyMs
+		r.config.Periods != p.ServerPeriods
 	r.config.BufferMs = p.ServerBufferMs
 	r.config.Periods = p.ServerPeriods
-	r.config.PulseLatencyMs = p.PulseLatencyMs
 	wasRecording := r.isRecording
 	r.mu.Unlock()
 
 	if changed {
-		log.Printf("Capture latency profile set to %s (buffer=%dms periods=%d pulse=%dms)",
-			p.Name, p.ServerBufferMs, p.ServerPeriods, p.PulseLatencyMs)
+		log.Printf("Capture latency profile set to %s (buffer=%dms periods=%d)",
+			p.Name, p.ServerBufferMs, p.ServerPeriods)
 	}
 	if changed && (wasRecording || r.broadcaster.HasSubscribers()) {
 		r.stopRecordingLocked()
@@ -182,20 +180,21 @@ func (r *Recorder) startRecordingLocked() bool {
 	devFilter := cfg.Device
 
 	var (
-		playID string
-		stream *malgo.Device
+		playID  string
+		matched bool
+		stream  *malgo.Device
 	)
 	err := r.client.do(func(ctx malgo.Context) error {
-		// The monitor tracks the playback (sink) device; find it so we can seed its
-		// current id once capture starts cleanly.
-		play, err := playbackDevice(ctx, devFilter)
+		// The monitor tracks the playback (sink) device; find it once so playID
+		// and its loopback monitor always correspond to the same endpoint.
+		play, m, err := playbackDeviceMatch(ctx, devFilter)
 		if err != nil {
 			log.Printf("Error selecting output to loop back: %v", err)
 			return err
 		}
 
 		// Capture the monitor of the chosen/current default output device.
-		info, err := loopbackCaptureDevice(ctx, devFilter)
+		info, err := loopbackCaptureDeviceFor(ctx, play)
 		if err != nil {
 			log.Printf("Error selecting monitor to loop back: %v", err)
 			return err
@@ -217,14 +216,9 @@ func (r *Recorder) startRecordingLocked() bool {
 		dc.Alsa.NoMMap = 1
 		dc.Capture.DeviceID = info.ID.Pointer()
 
-		var s *malgo.Device
-		err = withPulseLatency(cfg.PulseLatencyMs, func() error {
-			var initErr error
-			s, initErr = malgo.InitDevice(ctx, dc, malgo.DeviceCallbacks{
-				Data: r.onData,
-				Stop: r.onDeviceStopped,
-			})
-			return initErr
+		s, err := malgo.InitDevice(ctx, dc, malgo.DeviceCallbacks{
+			Data: r.onData,
+			Stop: r.onDeviceStopped,
 		})
 		if err != nil {
 			log.Printf("Error creating loopback capture: %v", err)
@@ -238,15 +232,22 @@ func (r *Recorder) startRecordingLocked() bool {
 			return err
 		}
 		playID = play.ID.String()
+		matched = m
 		stream = s
 		return nil
 	})
 	if err != nil {
+		if r.monitor != nil {
+			r.monitor.markDirty()
+		}
 		return false
 	}
 
 	if r.monitor != nil {
 		r.monitor.setCurrent(playID)
+		if !matched {
+			r.monitor.markDirty()
+		}
 	}
 	r.mu.Lock()
 	r.stream = stream

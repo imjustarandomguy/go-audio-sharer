@@ -344,6 +344,55 @@ func captureDeviceMatch(ctx malgo.Context, filter string) (*malgo.DeviceInfo, bo
 	return nil, false, errNoCaptureDevice
 }
 
+// matchMonitorIndex selects the index of the capture device monitoring
+// playName, preferring an exact "Monitor of <playName>" match over a substring
+// match. Returns -1 if no monitor matches.
+func matchMonitorIndex(capNames []string, playName string) int {
+	const monitorPrefix = "monitor of "
+	pn := strings.ToLower(playName)
+	exact := monitorPrefix + pn
+
+	for i, raw := range capNames {
+		name := strings.ToLower(raw)
+		if name == exact || name == pn {
+			return i
+		}
+	}
+	for i, raw := range capNames {
+		name := strings.ToLower(raw)
+		if strings.HasPrefix(name, monitorPrefix) && strings.Contains(name, pn) {
+			return i
+		}
+	}
+	return -1
+}
+
+// matchMonitorDevice selects the capture device monitoring playName,
+// preferring an exact "Monitor of <playName>" match over a substring match.
+func matchMonitorDevice(capDevs []malgo.DeviceInfo, playName string) (*malgo.DeviceInfo, bool) {
+	names := make([]string, len(capDevs))
+	for i := range capDevs {
+		names[i] = capDevs[i].Name()
+	}
+	idx := matchMonitorIndex(names, playName)
+	if idx < 0 {
+		return nil, false
+	}
+	return &capDevs[idx], true
+}
+
+// loopbackCaptureDeviceFor finds the monitor capture device for play.
+func loopbackCaptureDeviceFor(ctx malgo.Context, play *malgo.DeviceInfo) (*malgo.DeviceInfo, error) {
+	capDevs, err := ctx.Devices(malgo.Capture)
+	if err != nil {
+		return nil, err
+	}
+	if dev, ok := matchMonitorDevice(capDevs, play.Name()); ok {
+		return dev, nil
+	}
+	return nil, fmt.Errorf("no monitor capture device found for %q", play.Name())
+}
+
 // loopbackCaptureDevice finds the monitor capture device for the chosen/default
 // playback device. On Linux/PulseAudio this is the "Monitor of <sink>" capture
 // device, which streams whatever is currently playing (system loopback).
@@ -352,22 +401,7 @@ func loopbackCaptureDevice(ctx malgo.Context, filter string) (*malgo.DeviceInfo,
 	if err != nil {
 		return nil, err
 	}
-	capDevs, err := ctx.Devices(malgo.Capture)
-	if err != nil {
-		return nil, err
-	}
-	monitorPrefix := "monitor of "
-	for i := range capDevs {
-		name := strings.ToLower(capDevs[i].Name())
-		pn := strings.ToLower(play.Name())
-		if strings.HasPrefix(name, monitorPrefix) && strings.Contains(name, pn) {
-			return &capDevs[i], nil
-		}
-		if name == pn {
-			return &capDevs[i], nil
-		}
-	}
-	return nil, fmt.Errorf("no monitor capture device found for %q", play.Name())
+	return loopbackCaptureDeviceFor(ctx, play)
 }
 
 // DeviceMonitor watches for the default playback device changing (when filter

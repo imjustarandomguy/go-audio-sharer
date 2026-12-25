@@ -213,13 +213,12 @@ func main() {
 		capBufMs = *bufferMs
 	}
 	audioCfg := audio.Config{
-		SampleRate:     *sampleRate,
-		Channels:       *channels,
-		BitsPerSample:  16,
-		BufferMs:       capBufMs,
-		Periods:        activeProfile.ServerPeriods,
-		PulseLatencyMs: activeProfile.PulseLatencyMs,
-		Device:         *device,
+		SampleRate:    *sampleRate,
+		Channels:      *channels,
+		BitsPerSample: 16,
+		BufferMs:      capBufMs,
+		Periods:       activeProfile.ServerPeriods,
+		Device:        *device,
 	}
 
 	log.Printf("Starting server with latency mode %q and config: %+v", activeProfile.Name, audioCfg)

@@ -125,7 +125,9 @@ func (m *MicCapture) Start(strictFilter bool) error {
 		}
 
 		d, err := malgo.InitDevice(ctx, dc, malgo.DeviceCallbacks{
-			Data: m.handleCapture,
+			Data: func(_, in []byte, _ uint32) {
+				m.handleCapture(sendCh, in)
+			},
 		})
 		if err != nil {
 			return fmt.Errorf("could not init mic capture device: %w", err)
@@ -156,12 +158,8 @@ func (m *MicCapture) Start(strictFilter bool) error {
 	return nil
 }
 
-func (m *MicCapture) handleCapture(_, in []byte, _ uint32) {
-	if len(in) == 0 || m.stopping.Load() {
-		return
-	}
-	ch := m.sendCh
-	if ch == nil {
+func (m *MicCapture) handleCapture(ch chan *micBuf, in []byte) {
+	if len(in) == 0 || m.stopping.Load() || ch == nil {
 		return
 	}
 

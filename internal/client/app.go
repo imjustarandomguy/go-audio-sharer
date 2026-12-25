@@ -322,14 +322,13 @@ func (a *App) connectAndStream(ctx context.Context, onConnected func()) error {
 	clientCfg := a.Config()
 	prof := audio.ModeForLatencyMs(clientCfg.LatencyMs)
 	cfg := audio.Config{
-		SampleRate:     fmtInfo.SampleRate,
-		Channels:       fmtInfo.Channels,
-		BitsPerSample:  fmtInfo.BitsPerSample,
-		BufferMs:       clientCfg.LatencyMs,
-		PeriodMs:       prof.ClientPeriodMs,
-		Periods:        prof.ClientPeriods,
-		PulseLatencyMs: prof.PulseLatencyMs,
-		Device:         clientCfg.Device,
+		SampleRate:    fmtInfo.SampleRate,
+		Channels:      fmtInfo.Channels,
+		BitsPerSample: fmtInfo.BitsPerSample,
+		BufferMs:      clientCfg.LatencyMs,
+		PeriodMs:      prof.ClientPeriodMs,
+		Periods:       prof.ClientPeriods,
+		Device:        clientCfg.Device,
 	}
 
 	p, err := audio.NewPlayer(cfg)
